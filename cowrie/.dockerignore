@@ -1,0 +1,8 @@
+*
+!etc/
+!etc/cowrie.cfg
+!etc/userdb.txt
+!src/
+!patch.py
+!guard.c
+**/__pycache__/

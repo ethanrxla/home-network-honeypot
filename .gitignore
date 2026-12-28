@@ -2,3 +2,12 @@
 .venv/
 __pycache__/
 *.pyc
+.env.*
+!.env.example
+.honeypot*.json
+/data/
+/honeypot-data/
+*.log*
+cowrie.json*
+**/var/
+*.jsonl*
