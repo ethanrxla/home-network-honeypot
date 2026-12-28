@@ -1,0 +1,11 @@
+Package {
+    name: "hnh"
+    entry: "hnh.main"
+    ffi: Ffi {
+        symbols: ["hnh_*"]
+        common: Link { c_sources: ["host.c"] }
+        windows: Link { libs: ["winsqlite3", "ws2_32", "iphlpapi", "winhttp"] }
+        linux: Link { libs: ["sqlite3", "curl"] }
+    }
+    deps: [Dep { name: "toml", source: .Blood }]
+}

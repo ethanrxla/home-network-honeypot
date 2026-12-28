@@ -1,0 +1,57 @@
+namespace hnh
+
+struct Listener { name: str, port: str }
+
+priv fn bind_all(cfg: toml.Value, testing: bool, check: bool) -> Vec<Listener> needs { Native, std.sys.Stdio } {
+    let active: Vec<Listener> = []
+    for name in ["ftp","telnet","http","mysql","redis","vnc","rdp","smb"] {
+        if testing && (name == "rdp" || name == "smb") { continue }
+        let port = if testing { 0 } else { cfg.get_int(name) ?? 0 }
+        if !testing && port == 0 { continue }
+        let ip = if testing { "127.0.0.1" } else { cfg.get_str("${name}_ip") ?? "127.0.0.1" }
+        let result = host("listen",ip,"$port")
+        let msg = if number(result) == 0 { "skipped $name $ip:$port $result" } else { "listening $name $ip:$result" }
+        std.sys.Stdio.write_out("$msg\n") ?? ()
+        if number(result) == 0 {
+            if !check { emit("STATUS $msg") }
+        } else {
+            active.push(Listener { name: name.clone(), port: result })
+        }
+    }
+    active
+}
+
+struct Peer { ip: str, second: u64, hits: u64 }
+
+// Bounded linear storage keeps peer input out of hash tables. Every accepted
+// connection is closed immediately and reported, including over-limit attempts.
+fn over_limit(mut peers: Vec<Peer>, ip: str, now: u64) -> bool {
+    let vacant = peers.len()
+    for i in 0..peers.len() {
+        if peers[i].second != now {
+            vacant = i
+        } else if peers[i].ip == ip {
+            peers[i].hits += 1
+            return peers[i].hits > 8
+        }
+    }
+    let row = Peer { ip: ip.clone(), second: now, hits: 1 }
+    if vacant < peers.len() { peers[vacant] = row }
+    else if peers.len() < 256 { peers.push(row) }
+    else { return true }
+    false
+}
+
+fn poll(active: Vec<Listener>, now: u64, mut peers: Vec<Peer>) needs { Native } {
+    for i in 0..active.len() {
+        for _ in 0..32 {
+            let ip = host("accept","$i","")
+            if ip == "" { break }
+            let limited = over_limit(mut peers,ip,now)
+            let label = if limited { "rate exceeded" } else { "connect" }
+            emit("LAN $ip ${active[i].name} port=${active[i].port} $label")
+            save("LAN","$now")
+            if limited { break }
+        }
+    }
+}

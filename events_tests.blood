@@ -1,0 +1,79 @@
+namespace hnh
+
+test "every event including repetitions and unknown ids" {
+    for name in ["session.connect","client.version","login.failed","login.failed","login.success","command.input","command.input","session.file_download","session.file_upload","session.closed","future"] {
+        let msg = event("{\"eventid\":\"cowrie.$name\",\"src_ip\":\"10.0.0.2\",\"shasum\":\"abc\",\"url\":\"example.invalid\"}")
+        assert std.text.contains(msg,"cowrie.$name")
+        assert std.text.contains(msg,"SHA-256=abc")
+        assert std.text.contains(msg,"example.invalid")
+        assert std.text.starts_with(msg,"MALWARE") == std.text.contains(name,"file_")
+    }
+}
+
+test "reject malformed records" {
+    for s in ["","[]","null","{}","{\"eventid\":42}","{\"eventid\":\"other\"}","{\"eventid\":\"cowrie.a\",\"src_ip\":\"bad\"}"] {
+        assert event(s) == ""
+    }
+}
+
+test "no mentions, previews or webhook material" {
+    let secret = "/api/"
+    secret.push("webhooks/42/private")
+    let msg = event("{\"eventid\":\"cowrie.command.input\",\"input\":\"$secret\"}")
+    assert std.text.contains(msg,"[redacted]")
+    assert !std.text.contains(msg,"private")
+    assert !std.text.contains(clean("@everyone",300),"@")
+    assert std.text.contains(payload(msg),"\"parse\":[]")
+    assert std.text.contains(payload(msg),"\"flags\":4")
+}
+
+test "backoff honors both 429 signals and repeated failures" {
+    assert retry_seconds("2","{\"retry_after\":3.5}",0) == 3.5
+    assert retry_seconds("12.5","bad",1) == 12.5
+    assert retry_seconds("","",20) == 256.0
+}
+
+test "independent status wins and fallback remains ordered" {
+    let first = Head { id: 1, route: "SSH", due: 12500, failures: 1, url: "base" }
+    let second = Head { id: 2, route: "LAN", due: 0, failures: 0, url: "base" }
+    let status = Head { id: 3, route: "STATUS", due: 0, failures: 0, url: "status" }
+    let queue: Vec<Head> = [first.clone(),second.clone(),status]
+    assert (choose(queue,1) ?? first).id == 3
+    let shared: Vec<Head> = [second.clone(),first.clone()]
+    assert choose(shared,12000) is .None
+    assert (choose(shared,12500) ?? second).id == 1
+}
+
+test "vendor fallback" {
+    assert vendor("00000C123456",["00000C Cisco"]) == "Cisco"
+    assert vendor("020000123456",["bad"]) == "unknown"
+}
+
+test "parser boundaries" (seed: u64) {
+    let s = "{\"eventid\":\"cowrie.$seed\",\"input\":\"é@\"}"
+    let bytes = std.bytes.of_str(s)
+    let cut = seed % (bytes.len()+1)
+    let fragment = std.text.from_utf8_lossy(bytes.view_of()[0..cut])
+    assert event(fragment).len() <= 1902
+    assert !valid_hook(fragment)
+    assert retry_seconds(fragment,fragment,seed) >= 1.0
+    assert vendor("020000123456",[fragment]) == "unknown"
+}
+
+test "route override and fallback" {
+    assert resolve_hook("","base") == "base"
+    assert resolve_hook("local","base") == "local"
+    let prefix = "https://discord.com"
+    let suffix = "/api/"
+    suffix.push("webhooks/42/test")
+    assert valid_hook("$prefix$suffix")
+    assert !valid_hook("$prefix.invalid$suffix")
+}
+
+test "per-peer budget resets independently" {
+    let peers: Vec<Peer> = []
+    for _ in 0..8 { assert !over_limit(mut peers,"a",1) }
+    assert over_limit(mut peers,"a",1)
+    assert !over_limit(mut peers,"b",1)
+    assert !over_limit(mut peers,"a",2)
+}

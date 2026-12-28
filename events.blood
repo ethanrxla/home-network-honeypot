@@ -1,0 +1,58 @@
+namespace hnh
+
+fn clean(s: str, limit: u64) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    if std.text.contains(lower, "/webhooks/") { return "[redacted]" }
+    let result = ""
+    for word in std.text.split_whitespace(s) {
+        if result.len() > 0 { result.push(" ") }
+        result.push(word)
+        if result.len() >= limit { break }
+    }
+    let safe = std.text.replace(std.text.replace(result, "@", "_"), "`", "'")
+    if safe.len() <= limit { return safe }
+    std.text.from_utf8_lossy(std.bytes.of_str(safe).view_of()[0..limit])
+}
+
+fn event(raw: str) -> str {
+    let e = std.json.Value.parse(raw) ?? return ""
+    let .Some(name) = (e.get("eventid") ?? return "").as_str() else { return "" }
+    if !std.text.starts_with(name, "cowrie.") { return "" }
+    let route = if std.text.contains(name, "file_download") || std.text.contains(name, "file_upload") { "MALWARE" } else { "SSH" }
+    let ip = "unknown"
+    if e.get_view("src_ip") is .Some(src) {
+        if src.as_str() is .Some(value) {
+            if value != "" { ip = (std.sys.IpAddr.parse(value) ?? return "").text() }
+        } else if src.encode() != "null" { return "" }
+    }
+    let msg = "$route $ip ${clean(name, 300)}"
+    for key in ["timestamp","session","version","shasum","url","filename","outfile","input","duration"] {
+        if e.get_view(key) is .Some(field) {
+            let label = if key == "shasum" { "SHA-256" } else { key.clone() }
+            let value = field.as_str() ?? field.encode()
+            msg.push(" $label=${clean(value, 300)}")
+        }
+    }
+    clean(msg, 1900)
+}
+
+fn payload(msg: str) -> str {
+    // Never ping users or expand links from sensor data.
+    let body = "{\"content\":"
+    body.push(std.json.encode(msg))
+    body.push(",\"allowed_mentions\":{\"parse\":[]},\"flags\":4}")
+    body
+}
+
+fn retry_seconds(header: str, body: str, failures: u64) -> f64 {
+    let seconds: f64 = 1.0
+    for _ in 0..(if failures > 8 { 8 } else { failures }) { seconds *= 2.0 }
+    let delay = std.num.parse_f64(header) ?? 0.0
+    if delay > seconds && delay < 1.0e12 { seconds = delay }
+    let raw = std.json.Value.parse(body) ?? return seconds
+    if raw.get_view("retry_after") is .Some(n) {
+        let d = std.num.parse_f64(n.as_str() ?? n.encode()) ?? 0.0
+        if d > seconds && d < 1.0e12 { seconds = d }
+    }
+    seconds
+}

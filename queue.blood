@@ -1,0 +1,106 @@
+namespace hnh
+
+fn sql(statement: str, value: str = "") -> str needs { Native } {
+    host("sql", statement, value)
+}
+
+fn setup() needs { Native } {
+    let _ = sql("CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY, kind TEXT, message TEXT, due INTEGER DEFAULT 0, failures INTEGER DEFAULT 0)")
+    let _ = sql("CREATE INDEX IF NOT EXISTS by_kind ON pending(kind,id)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY)")
+}
+
+fn state(key: str) -> str needs { Native } {
+    sql("SELECT v FROM state WHERE k=?", key)
+}
+
+// Keys are internal constants only. Sensor values always use bindings.
+fn save(key: str, value: str) needs { Native } {
+    let _ = sql("INSERT INTO state VALUES('$key',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE v<>excluded.v", value)
+}
+
+fn emit(msg: str) needs { Native } {
+    let _ = sql("INSERT INTO pending(kind,message) VALUES(substr(?1,1,instr(?1,' ')-1),?1)", msg)
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn resolve_hook(override_url: str, fallback: str) -> str {
+    if override_url == "" { fallback.clone() } else { override_url.clone() }
+}
+
+fn valid_hook(url: str) -> bool {
+    let parts = std.text.split(url,"/")
+    if parts.len() != 7 && parts.len() != 8 { return false }
+    let i = parts.len()-3
+    parts[0] == "https:" && parts[1] == "" && parts[2] == "discord.com" && parts[3] == "api" &&
+        (i == 4 || (std.text.starts_with(parts[4],"v") && number(std.text.strip_prefix(parts[4],"v") ?? "") > 0)) &&
+        parts[i] == "webhooks" && number(parts[i+1]) > 0 && parts[i+2] != "" &&
+        !std.text.contains(url,"\\") && !std.text.contains(url," ") && !std.text.contains(url,"\n")
+}
+
+struct Head {
+    id: u64
+    due: u64
+    failures: u64
+    route: str
+    url: str
+}
+
+fn choose(heads: Vec<Head>, now: u64) -> Option<Head> {
+    let best: Option<Head> = .None
+    for h in heads {
+        if h.due > now { continue }
+        let blocked = false
+        for other in heads {
+            if other.url == h.url && other.id < h.id { blocked = true }
+        }
+        if blocked { continue }
+        if best is .Some(old) {
+            if old.route == "STATUS" || (h.route != "STATUS" && old.id < h.id) { continue }
+        }
+        best = .Some(h.clone())
+    }
+    best
+}
+
+fn next_head(urls: Vec<str>, now: u64) -> Option<Head> needs { Native } {
+    let heads: Vec<Head> = []
+    let i: u64 = 0
+    for kind in ["SSH","LAN","MALWARE","STATUS"] {
+        let row = sql("SELECT id||' '||due||' '||failures FROM pending WHERE kind=? ORDER BY id LIMIT 1",kind)
+        let parts = std.text.split(row," ")
+        if parts.len() == 3 {
+            heads.push(Head { id: number(parts[0]), due: number(parts[1]), failures: number(parts[2]), route: kind.clone(), url: urls[i].clone() })
+        }
+        i += 1
+    }
+    choose(heads, now)
+}
+
+fn finish(h: Head, response: str, now: u64) needs { Native } {
+    if response == "ok" {
+        let _ = sql("DELETE FROM pending WHERE id=${h.id}")
+    } else {
+        let fields = std.text.splitn(response,"\n",2)
+        let delay = retry_seconds(std.text.trim(fields[0]),fields.get_cloned(1) ?? "",h.failures)
+        let due = now + (delay*1000.0 + 0.999).to_u64()
+        let _ = sql("UPDATE pending SET due=$due,failures=failures+1 WHERE id=${h.id}")
+    }
+}
+
+fn millis() -> u64 needs { std.sys.Clock } { (std.time.wall_ns()/1000000).to_u64() }
+
+fn drain(urls: Vec<str>, dry: bool) -> bool needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let .Some(h) = next_head(urls,millis()) else { return false }
+    let msg = sql("SELECT message FROM pending WHERE id=${h.id}")
+    let response = "ok"
+    if dry {
+        std.sys.Stdio.write_out("DRY_RUN $msg\n") ?? return false
+    } else {
+        response = host("post",h.url,payload(msg))
+    }
+    finish(h,response,millis())
+    true
+}

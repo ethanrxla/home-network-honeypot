@@ -1,0 +1,94 @@
+namespace hnh
+
+fn follow(dir: str, now: u64, mut buf: Vec<u8>) needs { Native } {
+    if host("open",dir,state("cursor")) == "" { return }
+    for _ in 0..1000 {
+        let n = Native.request("line","","",mut buf)
+        if n == 0 { break }
+        let msg = event(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+        if msg != "" { emit(msg) }
+        else if n == buf.len()-1 { emit("STATUS oversized Cowrie record, details omitted") }
+        save("SSH","$now")
+    }
+    save("cursor",host("cursor","",""))
+}
+
+fn since(key: str, now: u64) -> u64 needs { Native } {
+    let value = state(key)
+    if value == "" { save(key,"$now"); return 0 }
+    let last = number(value)
+    if last > now { return 0 }
+    now-last
+}
+
+fn transition(key: str, bad: bool, problem: str, recovery: str) needs { Native } {
+    if bad != (state(key) == "bad") {
+        if bad {
+            emit("STATUS $problem")
+            save(key,"bad")
+        } else {
+            emit("STATUS $recovery")
+            save(key,"ok")
+        }
+    }
+}
+
+fn monitor(now: u64, count: u64, probe: str, lan: bool) needs { Native } {
+    if since("heartbeat",now) >= 21600 {
+        emit("STATUS heartbeat pending=$count")
+        save("heartbeat","$now")
+    }
+    if count < 30 {
+        let _ = sql("DELETE FROM state WHERE k='report'")
+    } else if state("report") == "" || since("report",now) >= 600 {
+        emit("STATUS backlog pending=$count")
+        save("report","$now")
+    }
+    for kind in ["SSH","LAN"] {
+        if kind == "LAN" && !lan { continue }
+        transition("quiet$kind",since(kind,now) >= 600,"$kind no logs for 10 minutes","$kind logging resumed")
+    }
+    let fields = std.text.split_whitespace(probe)
+    let bad = false
+    if fields.len() == 2 {
+        let boot = state("boot")
+        if boot != "" && boot != fields[0] { emit("STATUS SSH container restarted (possible crash)") }
+        save("boot",fields[0])
+        save("probe","$now")
+        bad = fields[1] != "1"
+    } else { bad = since("probe",now) >= 60 }
+    transition("health",bad,"SSH unhealthy or stopped","SSH healthy again")
+}
+
+fn vendor(mac: str, oui: Vec<str>) -> str {
+    for row in oui {
+        let pair = std.text.splitn(row," ",2)
+        if pair.len() == 2 && pair[0].len() == 6 && std.text.starts_with(mac,pair[0]) {
+            return std.text.trim(pair[1])
+        }
+    }
+    "unknown"
+}
+
+fn observe(row: str, oui: Vec<str>) needs { Native } {
+    let parts = std.text.split_whitespace(row)
+    if parts.len() != 2 { return }
+    let mac = parts[1]
+    if mac.len() != 12 { return }
+    let bits = std.num.parse_u64_radix(mac,16) ?? return
+    if bits == 0 || (bits & 0x010000000000) != 0 { return }
+    let ip = (std.sys.IpAddr.parse(parts[0]) ?? return).text()
+    sql("INSERT OR IGNORE INTO devices VALUES(?)",mac)
+    if sql("SELECT changes()") == "1" { emit("LAN new device $ip mac=$mac vendor=${vendor(mac,oui)}") }
+}
+
+fn collect(oui: Vec<str>) needs { Native } {
+    loop {
+        let row = host("neighbor","","")
+        if row == "" || row == "error" {
+            transition("collector",row == "error","neighbor table unavailable","neighbor table available")
+            break
+        }
+        observe(row,oui)
+    }
+}

@@ -1,0 +1,24 @@
+[Unit]
+Description=Home network honeypot monitor
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=hnh
+WorkingDirectory=/opt/hnh
+EnvironmentFile=-/opt/hnh/.env
+ExecStart=/opt/hnh/hnh run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ReadWritePaths=/opt/hnh/state
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
