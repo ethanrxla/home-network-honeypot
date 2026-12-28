@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -43,11 +44,11 @@ def select(env):
         if name == "smb" and not sys.platform.startswith("linux"):
             continue
         key = "SSH_PUBLIC_PORT" if name == "ssh" else name.upper() + "_PORT"
-        port = int(env.get(key, target))
-        bind = "0.0.0.0" if name == "ssh" else ip
+        port = int(env.get(key, 0 if name == "rdp" and sys.platform == "win32" else target))
+        bind = str(ipaddress.IPv4Address(env.get("SSH_BIND_IP", "0.0.0.0"))) if name == "ssh" else ip
         if not port:
             continue
-        if not 1 <= port <= 65535 or port == 22:
+        if not 1 <= port <= 65535 or (port == 22 and name != "ssh"):
             raise SystemExit(f"Invalid or reserved {key}")
         if port in used:
             print(f"Skipping {name}: {port} already selected by another listener")
@@ -81,6 +82,8 @@ def override(selected):
         services["canary"].update(ports=list(lan.values()), environment={"SERVICES": " ".join(lan)})
     else:
         services["canary"]["profiles"] = ["skipped"]
+    sensors = (["SSH"] if "ssh" in selected else []) + (["LAN"] if lan else [])
+    services["alerter"] = {"environment": {"SENSORS": " ".join(sensors)}}
     return {"services": services}
 
 
@@ -121,6 +124,9 @@ def start(env):
     finally:
         subprocess.run(COMPOSE + ["ps", "-a"], check=True)
     if WINDOWS:
+        print("Optional always-on settings (review before running):")
+        print("powercfg /change standby-timeout-ac 0")
+        print("powercfg /change hibernate-timeout-ac 0")
         print("Review only. Run approved rules in elevated PowerShell:")
         for name, binding in selected.items():
             ip, port, _ = binding.split(":")
@@ -171,12 +177,13 @@ def selftest():
     since = str(int(time.time()))
     marker = "check" + uuid.uuid4().hex[:12]
     host, port = local("cowrie", config["cowrie"]["ports"][0])
-    with paramiko.SSHClient() as client:
+    with socket.create_connection((host, port), timeout=8) as sock, paramiko.SSHClient() as client:
+        source = sock.getsockname()[0]
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(host, port, username=marker, password="junk-selftest",
+        client.connect(host, port, sock=sock, username=marker, password="junk-selftest",
                        allow_agent=False, look_for_keys=False, timeout=8, auth_timeout=10)
         client.exec_command("whoami", timeout=5)[1].read()
-    expected = [f"DRY_RUN login {marker}"]
+    expected = []
     canary = config["canary"]
     for name, binding in zip(canary.get("environment", {}).get("SERVICES", "").split(),
                              canary.get("ports", [])):
@@ -185,8 +192,14 @@ def selftest():
     for _ in range(30):
         logs = output(*COMPOSE, "logs", "--since", since, "alerter")
         missing = [s for s in expected if s not in logs]
+        peer = re.search(rf"DRY_RUN SSH (\S+) cowrie\.login\.success .*username={marker}\b", logs)
+        if not peer:
+            missing.append("marked SSH login")
         if not missing:
-            print("PASS: alerter saw SSH login and all published canaries", expected[1:])
+            print(f"SSH client={source} Cowrie peer={peer[1]}")
+            if peer[1] != source:
+                print("WARNING: source IP rewritten. Verify from a second LAN device before forwarding.")
+            print("PASS: alerter saw SSH login and all published canaries", expected)
             return
         time.sleep(1)
     raise SystemExit(f"Missing dry-run events: {missing}")
@@ -215,6 +228,9 @@ def main(action):
         raise SystemExit("fill DISCORD_WEBHOOK_URL")
     os.environ.update({key: env.get(key, default) for key, default in
                        {"DRY_RUN": "1", "DISCORD_WEBHOOK_URL": "", "DATA_DIR": "./data"}.items()})
+    for kind in ("SSH", "LAN", "MALWARE", "STATUS"):
+        key = "DISCORD_WEBHOOK_" + kind
+        os.environ[key] = env.get(key, "")
     if action == "start":
         start(env)
     elif action == "selftest":

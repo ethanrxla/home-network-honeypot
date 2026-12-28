@@ -65,13 +65,15 @@ device that joins, and optionally a fake SSH server (Cowrie) that records what a
    are suggestions only. Never forward LAN canaries or expose them over IPv6.
 4. Run the matching scripts/selftest.ps1 or scripts/selftest.sh. Require a
    fresh dry-run login and every selected LAN service in alerter output.
-   Verify source addresses from a second owned device before trusting dedupe.
+   Verify source addresses from a second owned device before trusting attribution.
 5. The owner creates a webhook in private #honeypot and fills the root .env.
    Never echo it. Stop with scripts/stop.ps1 or scripts/stop.sh, switch to
-   DRY_RUN=0 and restart. Confirm delivery before any public exposure.
+   DRY_RUN=0 and restart. Confirm every event arrives and check the six-hour heartbeat.
+   Optional DISCORD_WEBHOOK_SSH, _LAN, _MALWARE and _STATUS overrides use
+   the default webhook when blank. Keep the SQLite queue private.
 6. Explain that TCP 22 → 2222 exposes Cowrie to the internet. The owner
    reserves the PC address and handles forwarding. If port translation is
-   unavailable, leave forwarding off. Never expose the real SSH daemon.
+   unavailable, leave forwarding off unless the owner verifies the README same-port setup. Never expose the real SSH daemon.
    Keep the synthetic bait files fabricated and the observe-only guard enabled.
 
 ## Rules

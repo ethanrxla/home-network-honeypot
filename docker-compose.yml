@@ -20,11 +20,12 @@ services:
       test:
         - CMD
         - /cowrie/cowrie-env/bin/python3
-        - -c
-        - "import sys; sys.exit(0 if any(r.split()[1].endswith(':08AE') and r.split()[3] == '0A' for r in open('/proc/net/tcp').readlines()[1:]) else 1)"
+        - /probe.py
+        - SSH
     environment:
       AWS_EC2_METADATA_DISABLED: "true"
     volumes:
+      - "./scripts/probe.py:/probe.py:ro"
       - "${DATA_DIR:-./data}/cowrie:/cowrie/cowrie-git/var"
     networks: [ssh]
   canary:
@@ -32,20 +33,26 @@ services:
     build: ./canary
     healthcheck:
       <<: *probe
-      test: ["CMD", "python", "/run.py", "--health"]
+      test: ["CMD", "python", "/probe.py", "LAN"]
     environment:
       SERVICES: ""
     volumes:
+      - "./scripts/probe.py:/probe.py:ro"
       - "${DATA_DIR:-./data}/canary:/logs"
     networks: [lan]
   alerter:
     <<: *common
     build: ./alerter
+    stop_grace_period: 25s
     healthcheck:
       <<: *probe
-      test: ["CMD", "python", "-c", "import pathlib,sys; sys.exit(0 if pathlib.Path('/state/alerts.json').is_file() else 1)"]
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/state/alive').st_mtime > 60)"]
     environment:
       DISCORD_WEBHOOK_URL: "${DISCORD_WEBHOOK_URL:-}"
+      DISCORD_WEBHOOK_SSH: "${DISCORD_WEBHOOK_SSH:-}"
+      DISCORD_WEBHOOK_LAN: "${DISCORD_WEBHOOK_LAN:-}"
+      DISCORD_WEBHOOK_MALWARE: "${DISCORD_WEBHOOK_MALWARE:-}"
+      DISCORD_WEBHOOK_STATUS: "${DISCORD_WEBHOOK_STATUS:-}"
       DRY_RUN: "${DRY_RUN:-1}"
     volumes:
       - "${DATA_DIR:-./data}/cowrie/log/cowrie:/ssh:ro"

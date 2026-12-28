@@ -33,9 +33,9 @@ The first start creates `.env` and stops. Edit it locally using plain
 `KEY=value` lines without quotes. Leave `DRY_RUN=1` and the webhook blank.
 Choose a private, dedicated `DATA_DIR`, e.g. `D:/honeypot-data` or
 `~/honeypot-data`. Default `./data` is ignored. The two boots only share
-logs and dedupe state if both paths refer to the same mounted storage.
+logs and the SQLite queue if both paths refer to the same mounted storage.
 Use a filesystem supporting Docker bind mounts, UID 999 writes and atomic
-renames. The Linux launcher assigns the sensor subdirectories to UID 999.
+renames, plus SQLite locking. Run only one writer at a time. The Linux launcher assigns the sensor subdirectories to UID 999.
 Check available space and prune old logs and quarantined files offline.
 
 Set `LAN_BIND_IP` to the PC's LAN IPv4 address, e.g. `10.0.0.208`. The
@@ -45,11 +45,12 @@ Docker publishing can bypass UFW. Check Docker forwarding rules and IPv6
 exposure too. **Never forward canary ports on the router.**
 
 The defaults are FTP 21, Telnet 23, HTTP 80 (NAS login), MySQL 3306,
-Redis 6379, VNC 5900 and RDP 3389. On Linux only, OpenCanary's TCP
+Redis 6379 and VNC 5900. RDP defaults to 3389 on Linux and off on Windows.
+For an existing Windows .env set RDP_PORT=0 to keep real RDP private. On Linux only, OpenCanary's TCP
 banner module logs connections to SMB port 445 without running a share
 or negotiating SMB. Windows keeps 445. Change any `*_PORT` to remap
 the host port or set it to 0 to disable it. Cowrie SSH uses
-`SSH_PUBLIC_PORT=2222`. Cowrie Telnet and direct forwarding are disabled.
+`SSH_BIND_IP=0.0.0.0` and `SSH_PUBLIC_PORT=2222`. Cowrie Telnet and direct forwarding are disabled.
 
 ## PC verification checklist
 
@@ -62,34 +63,96 @@ the host port or set it to 0 to disable it. Cowrie SSH uses
 2. Once ready, run **`.\scripts\selftest.ps1`** or **`./scripts/selftest.sh`**
    in the activated environment. Require PASS. It uses disposable SSH credentials,
    exercises each published local canary and checks fresh dry-run alerter logs.
-   A login marker works even on repeated runs inside the SSH dedupe window.
+   It compares the actual client socket address with the Cowrie peer for
+   that unique login. A PASS checks delivery. Investigate any IP warning below.
 3. Check `docker compose -f docker-compose.yml -f .honeypot.json logs --tail 30 alerter`
-   privately. Expect an SSH summary after close, LAN events with container
-   ports and an hourly digest. Check `cowrie/log/cowrie/cowrie.json`,
-   `canary/opencanary.log` and `state/alerts.json` under DATA_DIR. Verify the
+   privately. Expect separate SSH events, LAN events with container
+   ports and a STATUS startup message. Check `cowrie/log/cowrie/cowrie.json`,
+   `canary/opencanary.log` and `state/alerts.sqlite3` under DATA_DIR. Verify the
    hook with `whoami` and `hostname` in a disposable local SSH session.
    Confirm outbound connections are blocked before forwarding anything.
-4. From another owned LAN device open the fake HTTP login and verify the
-   source address. Docker Desktop or NAT may replace it with a gateway IP,
-   collapsing several sources into one alert. Confirm persistence after
+4. From another owned LAN device try a junk SSH login to Cowrie and open
+   the fake HTTP login. Compare both source IPs with that device's LAN IP.
+   A local loopback mismatch alone is inconclusive. If Docker Desktop rewrites
+   remote peers to a gateway address, stop the Windows stack and run the same
+   bindings on native Pop!_OS Docker Engine with direct port publishing and
+   no proxy. Repeat both remote checks before forwarding. Confirm persistence after
    stop/start. Use `.\scripts\stop.ps1` or `./scripts/stop.sh` before
    changing settings or switching boots. Retain the generated override until stop.
 5. In Discord open private **#honeypot → Edit Channel → Integrations →
    Webhooks → New Webhook**, select that channel and copy the URL into
    `DISCORD_WEBHOOK_URL` in the root .env. Stop, set `DRY_RUN=0` and start.
-   Verify a LAN alert and the next digest. Never share .env, expanded
+   Verify each selected channel and the next heartbeat. Never share .env, expanded
    Compose config, inspect dumps, logs or screenshots containing the webhook.
+
+## Continuous alerts
+
+Every Cowrie event and LAN hit gets its own message, including repeated
+attempts. Create separate private webhooks as desired. Each blank setting
+uses `DISCORD_WEBHOOK_URL`.
+
+| Optional setting | Events |
+| --- | --- |
+| `DISCORD_WEBHOOK_SSH` | Connect, each login, client, commands, close and other SSH events |
+| `DISCORD_WEBHOOK_LAN` | OpenCanary hits |
+| `DISCORD_WEBHOOK_MALWARE` | Downloads and uploads with available URLs, filenames and SHA-256 |
+| `DISCORD_WEBHOOK_STATUS` | Start, stop, restart, health, backlog and six-hour heartbeat |
+
+Live alerts and log offsets commit together in SQLite. Each webhook drains
+in order. Failed requests stay queued with exponential backoff and Discord
+retry delays. A crash after delivery but before acknowledgment can repeat a
+message. A broken webhook blocks its queue until fixed. Keep free disk space
+and monitor log rotation during downtime. At 30 pending messages STATUS reports
+the count up to once per ten minutes. Give STATUS a separate webhook for timely
+warnings. A queued shutdown notice may arrive on restart. Dry runs advance
+log positions and print new events locally, leaving existing live alerts queued.
+
+All containers use `restart: unless-stopped`. Health probes record listener
+state and process start times without exposing the Docker socket. A sensor
+restart can indicate a crash or planned maintenance. Ten minutes of log silence
+triggers a separate warning even on an idle LAN. Logging again clears it.
+An alerter crash is reported on restart. No alerts can leave while the host
+is offline. Switching boots creates a monitoring gap until Docker and the
+stack are up again. Enable Docker startup, verify after reboot and disable
+automatic suspend on AC in Pop!_OS Power settings. On Windows the launcher
+prints these optional elevated PowerShell commands without running them.
+
+```powershell
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+```
 
 ## Internet SSH and safety
 
-Only monitor networks you administer. **Keep real SSH off port 22** and off
-the selected Cowrie port on both boots. Reserve the Ethernet device's DHCP
+Only monitor networks you administer. **Never forward real SSH.** Keep it off the
+selected LAN binding on both boots. Reserve the Ethernet device's DHCP
 address (e.g. 10.0.0.208) in the gateway. In the
 [Xfinity app](https://www.xfinity.com/support/articles/xfi-port-forwarding)
 open WiFi → View WiFi equipment → Advanced settings → Port forwarding →
 Add port forward. Select the PC and Manual Setup. Only if separate fields
 exist, map external **TCP 22** to internal **TCP 2222**. If there is only
-one port field, leave the forward off. A range of 22–2222 is unsafe.
+one port field, leave forwarding off unless the same-port setup below is
+verified. A range of 22–2222 is unsafe.
+
+**Optional same-port setup, owner only.** If real OpenSSH owns wildcard
+port 22, the launcher reports the conflict and skips Cowrie. Keep a working
+Tailscale session open and have local console access. In elevated PowerShell
+get the PC address with `tailscale ip -4`. Back up
+`C:\ProgramData\ssh\sshd_config`. Replace all global ListenAddress entries
+before any Match block with the following, substituting the actual Tailscale
+IPv4 for the placeholder. Remove wildcard and IPv6 listeners.
+
+```text
+AddressFamily inet
+ListenAddress <TAILSCALE_IPV4>:22
+```
+
+Validate with `sshd.exe -t` before restarting sshd. Verify a second Tailscale
+login and inspect `Get-NetTCPConnection -LocalPort 22 -State Listen` before
+closing the first session. Set `SSH_BIND_IP=10.0.0.208` and `SSH_PUBLIC_PORT=22`
+in .env, start and verify Cowrie owns that exact LAN endpoint. Only then
+forward TCP 22 to that device on 22. If either listener conflicts or the
+test fails, leave forwarding off.
 Verify from an owned off-LAN device using junk credentials. Remove the
 forward before repurposing the port or booting an unverified OS.
 
@@ -100,14 +163,9 @@ adds a Linux syscall filter blocking outbound connect and addressed sendto.
 Keep host egress restrictions in place as defense in depth. Observe only.
 Never fetch attacker URLs, execute artifacts, scan or contact sources.
 
-The alerter sends one closed SSH session per source per rolling 24 hours
-(also after five minutes without events), immediate LAN events and hourly
-counts. It reports the client, attempts, top three usernames and passwords,
-up to six commands and three file events with available SHA-256 hashes.
-No GeoIP database is bundled. Treat all content as hostile and private.
-Live mode sends IPs, attempted credentials and commands to Discord.
-Delivery is best effort with bounded retries. A restart can lose queued
-messages. Raw logs stay on disk, including sensitive inputs and IPs.
+Treat all content as hostile and private. Discord receives IPs, attempted
+credentials, commands and file metadata. Alerts abbreviate long fields.
+Keep original logs, quarantined files and the queue private.
 
 Run offline tests with `python -m unittest discover -s tests -v`.
 
