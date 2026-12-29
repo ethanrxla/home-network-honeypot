@@ -15,4 +15,9 @@ redis = 6379
 vnc_ip = "127.0.0.1"
 vnc = 5900
 rdp = 0
+# Windows only: accept SSH here and pass it to Cowrie with the real client
+# address. Needs SSH_ENDPOINT=haproxy:... in .env. Zero leaves it to Docker.
+ssh_ip = "127.0.0.1"
+ssh = 0
+ssh_backend = 22022
 smb = 0

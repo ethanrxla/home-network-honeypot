@@ -31,7 +31,7 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
         urls.push(url)
     }
     let cfg = toml.parse(std.sys.Fs.read_text("honeypot.toml") ?? return 2) ?? return 2
-    for name in ["ftp","telnet","http","mysql","redis","vnc","rdp","smb"] {
+    for name in ["ftp","telnet","http","mysql","redis","vnc","rdp","smb","ssh","ssh_backend"] {
         let port = cfg.get_int(name) ?? -1
         if port < 0 || port > 65535 { return 2 }
     }
@@ -69,6 +69,11 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
             poll(active,now,mut limits)
             if now >= next_poll {
                 collect(oui)
+                if (cfg.get_int("ssh") ?? 0) > 0 {
+                    let place = "${cfg.get_str("ssh_ip") ?? "127.0.0.1"}:${cfg.get_int("ssh") ?? 0}"
+                    let result = host("relay",place,"${cfg.get_int("ssh_backend") ?? 0}")
+                    transition("relay",number(result) == 0,"SSH port closed $place $result","SSH port open again $place")
+                }
                 next_poll = now+60
             }
             if now >= next_health {

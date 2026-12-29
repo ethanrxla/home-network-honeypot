@@ -289,6 +289,8 @@ uint64_t hnh_request(const unsigned char *op, size_t no, const unsigned char *a,
     snprintf(out, cap, "%llu %lld", (unsigned long long)file_id, offset);
   else if (IS("listen"))
     listen_on(x, atoi(y), out, cap);
+  else if (IS("relay"))
+    relay(x, atoi(y), out, cap);
   else if (IS("connect"))
     connect_test(atoi(x));
   else if (IS("accept"))

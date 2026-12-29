@@ -76,6 +76,131 @@ static void listen_on(const char *ip, int port, char *out, size_t cap) {
     fatal("local port");
   snprintf(out, cap, "%d", ntohs(addr.sin_port));
 }
+#ifdef _WIN32
+// Docker Desktop hides client addresses. Accept SSH here and hand each stream
+// to Cowrie on loopback behind a PROXY v1 header naming the real peer.
+#define RELAY_MAX 128
+static SOCKET relay_socket = INVALID_SOCKET;
+static u_short relay_backend;
+static volatile LONG relay_live;
+static int send_all(SOCKET s, const char *p, int n) {
+  while (n > 0) {
+    int sent = send(s, p, n, 0);
+    if (sent <= 0)
+      return 0;
+    p += sent;
+    n -= sent;
+  }
+  return 1;
+}
+static DWORD WINAPI relay_session(void *arg) {
+  SOCKET side[2] = {(SOCKET)arg, socket(AF_INET, SOCK_STREAM, 0)};
+  struct sockaddr_in from, to, backend = {0};
+  int from_len = sizeof from, to_len = sizeof to;
+  backend.sin_family = AF_INET;
+  backend.sin_port = htons(relay_backend);
+  backend.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  DWORD patience = 30000;
+  char src[64], dst[64], buf[16384];
+  if (side[1] == INVALID_SOCKET ||
+      getpeername(side[0], (struct sockaddr *)&from, &from_len) ||
+      getsockname(side[0], (struct sockaddr *)&to, &to_len) ||
+      !inet_ntop(AF_INET, &from.sin_addr, src, sizeof src) ||
+      !inet_ntop(AF_INET, &to.sin_addr, dst, sizeof dst) ||
+      connect(side[1], (struct sockaddr *)&backend, sizeof backend))
+    goto done;
+  for (int i = 0; i < 2; i++)
+    setsockopt(side[i], SOL_SOCKET, SO_SNDTIMEO, (char *)&patience,
+               sizeof patience);
+  int n = snprintf(buf, sizeof buf, "PROXY TCP4 %s %s %u %u\r\n", src, dst,
+                   ntohs(from.sin_port), ntohs(to.sin_port));
+  if (!send_all(side[1], buf, n))
+    goto done;
+  int open[2] = {1, 1};
+  while (open[0] || open[1]) {
+    fd_set ready;
+    FD_ZERO(&ready);
+    for (int i = 0; i < 2; i++)
+      if (open[i])
+        FD_SET(side[i], &ready);
+    struct timeval idle = {600, 0};
+    if (select(0, &ready, NULL, NULL, &idle) <= 0)
+      break;
+    for (int i = 0; i < 2; i++) {
+      if (!open[i] || !FD_ISSET(side[i], &ready))
+        continue;
+      n = recv(side[i], buf, sizeof buf, 0);
+      if (n < 0 || (n > 0 && !send_all(side[!i], buf, n)))
+        goto done;
+      if (!n) {
+        open[i] = 0;
+        shutdown(side[!i], SD_SEND);
+      }
+    }
+  }
+done:
+  closesocket(side[0]);
+  if (side[1] != INVALID_SOCKET)
+    closesocket(side[1]);
+  InterlockedDecrement(&relay_live);
+  return 0;
+}
+static DWORD WINAPI relay_accept(void *arg) {
+  for (;;) {
+    SOCKET peer = accept(relay_socket, NULL, NULL);
+    if (peer == INVALID_SOCKET) {
+      Sleep(100);
+      continue;
+    }
+    HANDLE t = NULL;
+    if (InterlockedIncrement(&relay_live) <= RELAY_MAX)
+      t = CreateThread(NULL, 0, relay_session, (void *)peer, 0, NULL);
+    if (t)
+      CloseHandle(t);
+    else {
+      InterlockedDecrement(&relay_live);
+      closesocket(peer);
+    }
+  }
+}
+#endif
+// Idempotent, so the caller can retry until the address exists and is free.
+static void relay(const char *where, int backend, char *out, size_t cap) {
+#ifdef _WIN32
+  char ip[64];
+  int port;
+  struct sockaddr_in addr = {0};
+  if (sscanf(where, "%63[0-9.]:%d", ip, &port) != 2 || port < 1 ||
+      port > 65535 || backend < 1 || backend > 65535 ||
+      inet_pton(AF_INET, ip, &addr.sin_addr) != 1)
+    fatal("relay config");
+  if (relay_socket == INVALID_SOCKET) {
+    BOOL exclusive = TRUE;
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET ||
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive,
+                   sizeof exclusive))
+      fatal("relay socket");
+    if (bind(s, (struct sockaddr *)&addr, sizeof addr) || listen(s, 32)) {
+      closesocket(s);
+      owner(port, out, cap);
+      return;
+    }
+    relay_backend = backend;
+    relay_socket = s;
+    HANDLE t = CreateThread(NULL, 0, relay_accept, NULL, 0, NULL);
+    if (!t)
+      fatal("relay thread");
+    CloseHandle(t);
+  }
+  snprintf(out, cap, "%d", port);
+#else
+  // Docker Engine on Linux keeps client addresses. Publish the port directly.
+  snprintf(out, cap, "relay is Windows only");
+#endif
+}
 static void connect_test(int port) {
   struct sockaddr_in addr = {0};
   addr.sin_family = AF_INET;
