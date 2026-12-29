@@ -14,6 +14,19 @@ fn clean(s: str, limit: u64) -> str {
     std.text.from_utf8_lossy(std.bytes.of_str(safe).view_of()[0..limit])
 }
 
+// Attempted logins are shown as typed, "@" included. payload() disables pings.
+fn credential(s: str) -> str {
+    if std.text.contains(std.text.ascii_lower_str(s), "/webhooks/") { return "[redacted]" }
+    let out = ""
+    let first = true
+    for part in s.split("@") {
+        if !first { out.push("@") }
+        first = false
+        out.push(clean(part, 100))
+    }
+    out
+}
+
 fn event(raw: str) -> str {
     let e = std.json.Value.parse(raw) ?? return ""
     let .Some(name) = (e.get("eventid") ?? return "").as_str() else { return "" }
@@ -33,7 +46,15 @@ fn event(raw: str) -> str {
             msg.push(" $label=${clean(value, 300)}")
         }
     }
-    clean(msg, 1900)
+    let out = clean(msg, 1700)
+    for key in ["username", "password"] {
+        if e.get_view(key) is .Some(field) {
+            let value = credential(field.as_str() ?? field.encode())
+            if value.len() > 100 { value = clean(value, 90) }
+            out.push(" $key=$value")
+        }
+    }
+    out
 }
 
 fn payload(msg: str) -> str {

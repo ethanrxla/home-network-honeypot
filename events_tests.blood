@@ -10,6 +10,16 @@ test "every event including repetitions and unknown ids" {
     }
 }
 
+test "attempted logins show the username and password as typed" {
+    let msg = event("{\"eventid\":\"cowrie.login.failed\",\"src_ip\":\"10.0.0.2\",\"username\":\"root\",\"password\":\"P@ssw0rd\"}")
+    assert std.text.contains(msg, " username=root password=P@ssw0rd")
+    assert std.text.contains(payload(msg), "\"parse\":[]")
+    assert credential("https://x/api/webhooks/1/a@b") == "[redacted]"
+    let long = ""
+    for _ in 0..400 { long.push("a@") }
+    assert event("{\"eventid\":\"cowrie.login.failed\",\"username\":\"$long\",\"password\":\"$long\"}").len() <= 1902
+}
+
 test "reject malformed records" {
     for s in ["","[]","null","{}","{\"eventid\":42}","{\"eventid\":\"other\"}","{\"eventid\":\"cowrie.a\",\"src_ip\":\"bad\"}"] {
         assert event(s) == ""
