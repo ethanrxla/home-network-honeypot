@@ -114,6 +114,9 @@ done:
     int spent = *reply.remaining && !atoi(reply.remaining);
     snprintf(out, cap, "ok %s", spent ? reply.reset : "");
   }
+  else if (status == 400 || status == 413)
+    // Discord will never accept this content. Other failures are retried.
+    snprintf(out, cap, "rejected %ld", status);
   else if (status == 429)
     snprintf(out, cap, "%s\n%s", reply.delay, reply.body);
 }

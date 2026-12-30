@@ -176,6 +176,7 @@ static FILE *successor(const char *dir, uint64_t id, int same) {
 static uint64_t file_id;
 static long long offset;
 static int partial;
+static long long partial_end; // file size when the unfinished line was read
 static void follow(const char *dir, const char *saved, char *out, size_t cap) {
   char path[1024];
   snprintf(path, sizeof path, "%s/cowrie.json", dir);
@@ -202,7 +203,9 @@ static void follow(const char *dir, const char *saved, char *out, size_t cap) {
   if (ftello(logfile) < offset)
     offset = 0;
   if (current && file_id != identity(current) &&
-      (ftello(logfile) == offset || partial)) {
+      // Leave an unfinished last line behind only if the file has not grown.
+      (ftello(logfile) == offset ||
+       (partial && ftello(logfile) == partial_end))) {
     fclose(logfile);
     logfile = successor(dir, file_id, 0);
     if (!logfile) {
@@ -230,6 +233,7 @@ static void line(char *out, size_t cap) {
     fatal("read log");
   if (c == EOF) {
     partial = n != 0;
+    partial_end = ftello(logfile);
     out[0] = 0;
     return;
   }

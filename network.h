@@ -82,7 +82,14 @@ static void listen_on(const char *ip, int port, char *out, size_t cap) {
 #define RELAY_MAX 128
 static SOCKET relay_socket = INVALID_SOCKET;
 static u_short relay_backend;
-static volatile LONG relay_live;
+// One slot per live session, holding the visitor's address. Zero is free.
+// A single visitor cannot use them all.
+#define RELAY_PER_SOURCE 8
+static volatile LONG relay_source[RELAY_MAX];
+typedef struct {
+  SOCKET peer;
+  int slot;
+} Visitor;
 static int send_all(SOCKET s, const char *p, int n) {
   while (n > 0) {
     int sent = send(s, p, n, 0);
@@ -94,7 +101,9 @@ static int send_all(SOCKET s, const char *p, int n) {
   return 1;
 }
 static DWORD WINAPI relay_session(void *arg) {
-  SOCKET side[2] = {(SOCKET)arg, socket(AF_INET, SOCK_STREAM, 0)};
+  Visitor v = *(Visitor *)arg;
+  free(arg);
+  SOCKET side[2] = {v.peer, socket(AF_INET, SOCK_STREAM, 0)};
   struct sockaddr_in from, to, backend = {0};
   int from_len = sizeof from, to_len = sizeof to;
   backend.sin_family = AF_INET;
@@ -123,7 +132,8 @@ static DWORD WINAPI relay_session(void *arg) {
     for (int i = 0; i < 2; i++)
       if (open[i])
         FD_SET(side[i], &ready);
-    struct timeval idle = {600, 0};
+    // Once the honeypot hangs up, the visitor gets five seconds to do the same.
+    struct timeval idle = {open[1] ? 600 : 5, 0};
     if (select(0, &ready, NULL, NULL, &idle) <= 0)
       break;
     for (int i = 0; i < 2; i++) {
@@ -142,23 +152,41 @@ done:
   closesocket(side[0]);
   if (side[1] != INVALID_SOCKET)
     closesocket(side[1]);
-  InterlockedDecrement(&relay_live);
+  InterlockedExchange(&relay_source[v.slot], 0);
   return 0;
 }
 static DWORD WINAPI relay_accept(void *arg) {
   for (;;) {
-    SOCKET peer = accept(relay_socket, NULL, NULL);
+    struct sockaddr_in from = {0};
+    int len = sizeof from;
+    SOCKET peer = accept(relay_socket, (struct sockaddr *)&from, &len);
     if (peer == INVALID_SOCKET) {
       Sleep(100);
       continue;
     }
+    // Only this thread claims slots. Sessions only release their own.
+    LONG source = (LONG)from.sin_addr.s_addr;
+    int slot = -1, same = 0;
+    for (int i = 0; i < RELAY_MAX; i++) {
+      LONG held = relay_source[i];
+      if (!held)
+        slot = i;
+      else if (held == source)
+        same++;
+    }
     HANDLE t = NULL;
-    if (InterlockedIncrement(&relay_live) <= RELAY_MAX)
-      t = CreateThread(NULL, 0, relay_session, (void *)peer, 0, NULL);
+    Visitor *v = slot >= 0 && same < RELAY_PER_SOURCE ? malloc(sizeof *v) : NULL;
+    if (v) {
+      *v = (Visitor){peer, slot};
+      InterlockedExchange(&relay_source[slot], source);
+      t = CreateThread(NULL, 0, relay_session, v, 0, NULL);
+    }
     if (t)
       CloseHandle(t);
     else {
-      InterlockedDecrement(&relay_live);
+      if (v)
+        InterlockedExchange(&relay_source[slot], 0);
+      free(v);
       closesocket(peer);
     }
   }

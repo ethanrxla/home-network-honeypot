@@ -9,6 +9,9 @@ fn setup() needs { Native } {
     let _ = sql("CREATE INDEX IF NOT EXISTS by_kind ON pending(kind,id)")
     let _ = sql("CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)")
     let _ = sql("CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY)")
+    // solo: alerts to send one at a time. rejected: alerts Discord refused, kept for inspection.
+    let _ = sql("CREATE TABLE IF NOT EXISTS solo(id INTEGER PRIMARY KEY)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS rejected(id INTEGER PRIMARY KEY, kind TEXT, message TEXT, status TEXT)")
 }
 
 fn state(key: str) -> str needs { Native } {
@@ -123,20 +126,41 @@ fn batch(h: Head, urls: Vec<str>) -> Batch needs { Native } {
         let row = sql("SELECT id||' '||message FROM pending WHERE id>=$from AND kind IN (${out.kinds}) ORDER BY id LIMIT 1")
         let parts = std.text.splitn(row," ",2)
         if parts.len() != 2 { break }
-        if !out.lines.is_empty() && size+parts[1].len()+1 > POST_BYTES { break }
+        let alone = sql("SELECT 1 FROM solo WHERE id=${parts[0]}") == "1"
+        if !out.lines.is_empty() && (alone || size+parts[1].len()+1 > POST_BYTES) { break }
         size += parts[1].len()+1
         out.last = number(parts[0])
         from = out.last+1
         out.lines.push(parts[1].clone())
+        if alone { break }
     }
     out
+}
+
+// Discord refused the content. Retry a group one alert at a time, then set aside the bad one.
+fn reject(h: Head, b: Batch, status: str) needs { Native } {
+    let range = "FROM pending WHERE id>=${h.id} AND id<=${b.last} AND kind IN (${b.kinds})"
+    let _ = sql("BEGIN")
+    if b.lines.len() > 1 {
+        let _ = sql("INSERT OR IGNORE INTO solo SELECT id $range")
+    } else {
+        let _ = sql("INSERT INTO rejected(kind,message,status) SELECT kind,message,? $range",status)
+        let _ = sql("DELETE FROM rejected WHERE id<=(SELECT max(id) FROM rejected)-1000")
+        let _ = sql("DELETE FROM solo WHERE id=${h.id}")
+        let _ = sql("DELETE $range")
+        if h.route != "STATUS" { emit("STATUS Discord refused an alert ($status), kept in the rejected table") }
+    }
+    let _ = sql("COMMIT")
 }
 
 fn finish(h: Head, response: str, now: u64, sent: Option<Batch> = .None) needs { Native } {
     if std.text.starts_with(response,"ok") {
         if sent is .Some(b) {
+            let _ = sql("DELETE FROM solo WHERE id>=${h.id} AND id<=${b.last}")
             let _ = sql("DELETE FROM pending WHERE id>=${h.id} AND id<=${b.last} AND kind IN (${b.kinds})")
         } else { let _ = sql("DELETE FROM pending WHERE id=${h.id}") }
+    } else if std.text.starts_with(response,"rejected ") && sent is .Some(b) {
+        reject(h,b,response)
     } else {
         let fields = std.text.splitn(response,"\n",2)
         let delay = retry_seconds(std.text.trim(fields[0]),fields.get_cloned(1) ?? "",h.failures)

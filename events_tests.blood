@@ -20,6 +20,19 @@ test "attempted logins show the username and password as typed" {
     assert event("{\"eventid\":\"cowrie.login.failed\",\"username\":\"$long\",\"password\":\"$long\"}").len() <= 1902
 }
 
+test "control characters are visible and later fields survive" {
+    let msg = event("{\"eventid\":\"cowrie.login.failed\",\"username\":\"a\\u0000b\\u001b\",\"password\":\"kept\"}")
+    assert std.text.contains(msg, "username=a\\x00b\\x1b password=kept")
+}
+
+test "long commands are kept and cannot leave the code block" {
+    let long = "echo "
+    for _ in 0..500 { long.push("x") }
+    assert std.text.contains(event("{\"eventid\":\"cowrie.command.input\",\"input\":\"$long\"}"), long)
+    let body = payload(event("{\"eventid\":\"cowrie.command.input\",\"input\":\"```||[a](b)\"}"))
+    assert std.text.split(body, "```").len() == 3
+}
+
 test "reject malformed records" {
     for s in ["","[]","null","{}","{\"eventid\":42}","{\"eventid\":\"other\"}","{\"eventid\":\"cowrie.a\",\"src_ip\":\"bad\"}"] {
         assert event(s) == ""
