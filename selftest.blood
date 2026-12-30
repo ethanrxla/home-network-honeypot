@@ -9,7 +9,8 @@ fn selftest(active: Vec<Listener>, urls: Vec<str>, mut buf: Vec<u8>) -> u8 needs
     host("fixture","{\"eventid\":\"cowrie.session.connect\"}\n","")
     follow("",1,mut buf)
     if sql("SELECT count(*) FROM pending WHERE kind='SSH'") != "1" { return 1 }
-    while drain(urls,true) {}
+    let gates: Vec<u64> = []
+    while drain(urls,true,mut gates) {}
     if sql("SELECT count(*) FROM pending") != "0" { return 1 }
     sql("BEGIN")
     save("cursor","rollback")
@@ -50,5 +51,23 @@ fn selftest(active: Vec<Listener>, urls: Vec<str>, mut buf: Vec<u8>) -> u8 needs
     finish(retry,"ok",12500)
     let .Some(second) = next_head(shared,12500) else { return 1 }
     if second.route != "LAN" { return 1 }
+    // One post carries every waiting alert that fits, in order, for that webhook only.
+    sql("DELETE FROM pending")
+    let long = "LAN "
+    for _ in 0..1000 { long.push("x") }
+    for msg in ["SSH a","LAN b","STATUS other","SSH c",long.clone(),long] { emit(msg) }
+    let .Some(head) = next_head(shared,0) else { return 1 }
+    if head.route != "STATUS" { return 1 }
+    finish(head,"ok",0,.Some(batch(head,shared)))
+    let .Some(group) = next_head(shared,0) else { return 1 }
+    let sent = batch(group,shared)
+    if sent.lines.len() != 4 || sent.lines[0] != "SSH a" || sent.lines[1] != "LAN b" || sent.lines[2] != "SSH c" { return 1 }
+    finish(group,"1.5\n",0,.Some(sent))
+    if sql("SELECT count(*) FROM pending") != "5" { return 1 }
+    if next_head(shared,1499) is .Some(_) { return 1 }
+    if next_head(shared,2500,[9000,9000,9000,0]) is .Some(_) { return 1 }
+    let .Some(again) = next_head(shared,9000,[9000,9000,9000,0]) else { return 1 }
+    finish(again,"ok 0.5",9000,.Some(batch(again,shared)))
+    if sql("SELECT count(*) FROM pending") != "1" { return 1 }
     0
 }

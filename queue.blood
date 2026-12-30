@@ -40,6 +40,23 @@ fn valid_hook(url: str) -> bool {
         !std.text.contains(url,"\\") && !std.text.contains(url," ") && !std.text.contains(url,"\n")
 }
 
+// Unversioned webhook URLs use an old API that reports waits in milliseconds, so name the version.
+fn versioned(url: str) -> str {
+    std.text.replace(url, "discord.com/api/webhooks/", "discord.com/api/v10/webhooks/")
+}
+
+// Discord allows about 30 webhook posts a minute, in bursts of 5.
+const POST_GAP: u64 = 2000
+const POST_BYTES: u64 = 1900
+
+// How long to wait after a post, from "ok" or "ok <seconds until the limit resets>".
+fn post_gap(response: str) -> u64 {
+    let reset = std.num.parse_f64(std.text.trim(std.text.strip_prefix(response,"ok") ?? "")) ?? 0.0
+    if !(reset > 0.0 && reset < 3600.0) { return POST_GAP }
+    let wait = (reset*1000.0 + 0.999).to_u64()
+    if wait > POST_GAP { wait } else { POST_GAP }
+}
+
 struct Head {
     id: u64
     due: u64
@@ -65,23 +82,61 @@ fn choose(heads: Vec<Head>, now: u64) -> Option<Head> {
     best
 }
 
-fn next_head(urls: Vec<str>, now: u64) -> Option<Head> needs { Native } {
+// gates holds the earliest next post time for each route's webhook.
+fn next_head(urls: Vec<str>, now: u64, gates: Vec<u64> = []) -> Option<Head> needs { Native } {
     let heads: Vec<Head> = []
     let i: u64 = 0
     for kind in ["SSH","LAN","MALWARE","STATUS"] {
         let row = sql("SELECT id||' '||due||' '||failures FROM pending WHERE kind=? ORDER BY id LIMIT 1",kind)
         let parts = std.text.split(row," ")
         if parts.len() == 3 {
-            heads.push(Head { id: number(parts[0]), due: number(parts[1]), failures: number(parts[2]), route: kind.clone(), url: urls[i].clone() })
+            let gate = gates.get_cloned(i) ?? 0
+            let due = number(parts[1])
+            heads.push(Head { id: number(parts[0]), due: if gate > due { gate } else { due }, failures: number(parts[2]), route: kind.clone(), url: urls[i].clone() })
         }
         i += 1
     }
     choose(heads, now)
 }
 
-fn finish(h: Head, response: str, now: u64) needs { Native } {
-    if response == "ok" {
-        let _ = sql("DELETE FROM pending WHERE id=${h.id}")
+struct Batch {
+    kinds: str
+    last: u64
+    lines: Vec<str>
+}
+
+// The oldest waiting alerts for one webhook, in order, as many as fit in one Discord message.
+fn batch(h: Head, urls: Vec<str>) -> Batch needs { Native } {
+    let kinds = ""
+    let i: u64 = 0
+    for kind in ["SSH","LAN","MALWARE","STATUS"] {
+        if urls[i] == h.url {
+            if kinds != "" { kinds.push(",") }
+            kinds.push("'$kind'")
+        }
+        i += 1
+    }
+    let out = Batch { kinds, last: h.id, lines: [] }
+    let size: u64 = 0
+    let from = h.id
+    while true {
+        let row = sql("SELECT id||' '||message FROM pending WHERE id>=$from AND kind IN (${out.kinds}) ORDER BY id LIMIT 1")
+        let parts = std.text.splitn(row," ",2)
+        if parts.len() != 2 { break }
+        if !out.lines.is_empty() && size+parts[1].len()+1 > POST_BYTES { break }
+        size += parts[1].len()+1
+        out.last = number(parts[0])
+        from = out.last+1
+        out.lines.push(parts[1].clone())
+    }
+    out
+}
+
+fn finish(h: Head, response: str, now: u64, sent: Option<Batch> = .None) needs { Native } {
+    if std.text.starts_with(response,"ok") {
+        if sent is .Some(b) {
+            let _ = sql("DELETE FROM pending WHERE id>=${h.id} AND id<=${b.last} AND kind IN (${b.kinds})")
+        } else { let _ = sql("DELETE FROM pending WHERE id=${h.id}") }
     } else {
         let fields = std.text.splitn(response,"\n",2)
         let delay = retry_seconds(std.text.trim(fields[0]),fields.get_cloned(1) ?? "",h.failures)
@@ -92,15 +147,18 @@ fn finish(h: Head, response: str, now: u64) needs { Native } {
 
 fn millis() -> u64 needs { std.sys.Clock } { (std.time.wall_ns()/1000000).to_u64() }
 
-fn drain(urls: Vec<str>, dry: bool) -> bool needs { Native, std.sys.Clock, std.sys.Stdio } {
-    let .Some(h) = next_head(urls,millis()) else { return false }
-    let msg = sql("SELECT message FROM pending WHERE id=${h.id}")
+fn drain(urls: Vec<str>, dry: bool, mut gates: Vec<u64>) -> bool needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let .Some(h) = next_head(urls,millis(),gates) else { return false }
+    let sent = batch(h,urls)
     let response = "ok"
     if dry {
-        std.sys.Stdio.write_out("DRY_RUN $msg\n") ?? return false
+        for msg in sent.lines { std.sys.Stdio.write_out("DRY_RUN $msg\n") ?? return false }
     } else {
-        response = host("post",h.url,payload(msg))
+        response = host("post",h.url,payload(std.text.join(sent.lines,"\n")))
+        let next = millis()+post_gap(response)
+        while gates.len() < urls.len() { gates.push(0) }
+        for i in 0..urls.len() { if urls[i] == h.url { gates[i] = next } }
     }
-    finish(h,response,millis())
+    finish(h,response,millis(),.Some(sent))
     true
 }

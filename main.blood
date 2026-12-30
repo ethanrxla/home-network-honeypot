@@ -28,7 +28,7 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
             std.sys.Stdio.write_out("Check Discord webhook settings\n") ?? ()
             return 2
         }
-        urls.push(url)
+        urls.push(versioned(url))
     }
     let cfg = toml.parse(std.sys.Fs.read_text("honeypot.toml") ?? return 2) ?? return 2
     for name in ["ftp","telnet","http","mysql","redis","vnc","rdp","smb","ssh","ssh_backend"] {
@@ -59,6 +59,7 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
     if testing { return selftest(active,urls,mut buf) }
     let oui = std.text.split(std.sys.Fs.read_text("oui.txt") ?? return 2,"\n")
     let limits: Vec<Peer> = []
+    let gates: Vec<u64> = []
     let next_poll: u64 = 0
     let next_health: u64 = 0
     while host("stop","","") == "0" {
@@ -85,7 +86,7 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
         let busy = false
         let budget: u64 = if dry { 1000 } else { 1 }
         for _ in 0..budget {
-            busy = drain(urls,dry)
+            busy = drain(urls,dry,mut gates)
             if !busy { break }
         }
         if !busy { std.time.sleep(std.time.millis(100)) }
@@ -96,7 +97,9 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
         save("running","no")
         sql("COMMIT")
         let deadline = millis()+7000
-        while millis()<deadline && drain(urls,dry) {}
+        while millis()<deadline && sql("SELECT count(*) FROM pending") != "0" {
+            if !drain(urls,dry,mut gates) { std.time.sleep(std.time.millis(100)) }
+        }
     }
     0
 }

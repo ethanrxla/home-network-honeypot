@@ -70,6 +70,17 @@ test "parser boundaries" (seed: u64) {
     assert vendor("020000123456",[fragment]) == "unknown"
 }
 
+test "posts are paced and waits are read in seconds" {
+    assert post_gap("ok") == 2000
+    assert post_gap("ok 0.4") == 2000
+    assert post_gap("ok 4.25") >= 4250 && post_gap("ok 4.25") <= 4251
+    assert post_gap("ok -1") == 2000 && post_gap("ok nan") == 2000 && post_gap("") == 2000
+    let old = "https://discord.com/api"
+    old.push("/webhooks/42/test")
+    assert std.text.contains(versioned(old), "/api/v10/web") && valid_hook(versioned(old))
+    assert versioned(versioned(old)) == versioned(old)
+}
+
 test "route override and fallback" {
     assert resolve_hook("","base") == "base"
     assert resolve_hook("local","base") == "local"

@@ -1,17 +1,25 @@
 // POST only to Discord. No redirects, response logging or URL-bearing errors.
 typedef struct {
-  char delay[64], body[4096];
+  char delay[64], remaining[64], reset[64], body[4096];
   size_t used;
 } Reply;
 #ifndef _WIN32
 static size_t header(char *p, size_t size, size_t count, void *ctx) {
   Reply *r = ctx;
   size_t n = size * count;
-  if (n > 12 && n - 12 < sizeof r->delay &&
-      !strncasecmp(p, "Retry-After:", 12)) {
-    memcpy(r->delay, p + 12, n - 12);
-    r->delay[n - 12] = 0;
-    r->delay[strcspn(r->delay, "\r\n")] = 0;
+  struct {
+    const char *name;
+    char *out;
+  } want[] = {{"Retry-After:", r->delay},
+              {"X-RateLimit-Remaining:", r->remaining},
+              {"X-RateLimit-Reset-After:", r->reset}};
+  for (int i = 0; i < 3; i++) {
+    size_t k = strlen(want[i].name);
+    if (n > k && n - k < sizeof r->delay && !strncasecmp(p, want[i].name, k)) {
+      memcpy(want[i].out, p + k, n - k);
+      want[i].out[n - k] = 0;
+      want[i].out[strcspn(want[i].out, "\r\n")] = 0;
+    }
   }
   return n;
 }
@@ -24,6 +32,13 @@ static size_t receive(char *p, size_t size, size_t count, void *ctx) {
   r->used += n;
   return n;
 }
+#else
+static void field(HINTERNET req, LPCWSTR name, char *out, int cap) {
+  WCHAR value[64];
+  DWORD bytes = sizeof value;
+  if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, name, value, &bytes, NULL))
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, out, cap, NULL, NULL);
+}
 #endif
 static void post(const char *url, const char *payload, char *out, size_t cap) {
   Reply reply = {0};
@@ -32,7 +47,7 @@ static void post(const char *url, const char *payload, char *out, size_t cap) {
   HINTERNET session = WinHttpOpen(L"hnh/1", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL,
                                   NULL, 0),
             conn = NULL, req = NULL;
-  WCHAR path[2048], delay[64];
+  WCHAR path[2048];
   DWORD bytes = sizeof(DWORD), code = 0;
   if (!session || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url + 19,
                                        -1, path, 2048))
@@ -57,12 +72,10 @@ static void post(const char *url, const char *payload, char *out, size_t cap) {
           &code, &bytes, NULL))
     goto done;
   status = code;
+  field(req, L"Retry-After", reply.delay, sizeof reply.delay);
+  field(req, L"X-RateLimit-Remaining", reply.remaining, sizeof reply.remaining);
+  field(req, L"X-RateLimit-Reset-After", reply.reset, sizeof reply.reset);
   if (code == 429) {
-    bytes = sizeof delay;
-    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"Retry-After", delay,
-                            &bytes, NULL))
-      WideCharToMultiByte(CP_UTF8, 0, delay, -1, reply.delay,
-                          sizeof reply.delay, NULL, NULL);
     while (reply.used < sizeof reply.body - 1 &&
            WinHttpReadData(req, reply.body + reply.used,
                            (DWORD)(sizeof reply.body - 1 - reply.used),
@@ -96,8 +109,11 @@ done:
   curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
 #endif
-  if (status >= 200 && status < 300)
-    snprintf(out, cap, "ok");
+  if (status >= 200 && status < 300) {
+    // No posts left for now: say how many seconds until Discord allows more.
+    int spent = *reply.remaining && !atoi(reply.remaining);
+    snprintf(out, cap, "ok %s", spent ? reply.reset : "");
+  }
   else if (status == 429)
     snprintf(out, cap, "%s\n%s", reply.delay, reply.body);
 }
