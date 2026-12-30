@@ -1,0 +1,12 @@
+# Selected IEEE MA-L prefixes. Unknown and randomized addresses are expected.
+00000C Cisco
+000569 VMware
+000C29 VMware
+005056 VMware
+001C42 Parallels
+001B63 Apple
+001A11 Google
+001D0F TP-Link
+B827EB Raspberry Pi
+DCA632 Raspberry Pi
+E45F01 Raspberry Pi

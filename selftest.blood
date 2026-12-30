@@ -1,0 +1,90 @@
+namespace hnh
+
+fn selftest(active: Vec<Listener>, urls: Vec<str>, mut buf: Vec<u8>) -> u8 needs { Native, std.sys.Stdio, std.sys.Clock } {
+    if active.len() != 6 { return 1 }
+    for listener in active { host("connect",listener.port,"") }
+    let peers: Vec<Peer> = []
+    poll(active,1,mut peers)
+    if sql("SELECT count(*) FROM pending WHERE kind='LAN'") != "6" { return 1 }
+    host("fixture","{\"eventid\":\"cowrie.session.connect\"}\n","")
+    follow("",1,mut buf)
+    if sql("SELECT count(*) FROM pending WHERE kind='SSH'") != "1" { return 1 }
+    let gates: Vec<u64> = []
+    while drain(urls,true,mut gates) {}
+    if sql("SELECT count(*) FROM pending") != "0" { return 1 }
+    sql("BEGIN")
+    save("cursor","rollback")
+    emit("LAN rollback")
+    sql("ROLLBACK")
+    if state("cursor") == "rollback" || sql("SELECT count(*) FROM pending") != "0" { return 1 }
+    monitor(0,0,"123 1",true)
+    monitor(599,0,"123 1",true)
+    if sql("SELECT count(*) FROM pending") != "0" { return 1 }
+    monitor(601,31,"123 1",true)
+    monitor(602,32,"123 1",true)
+    if sql("SELECT count(*) FROM pending") != "3" { return 1 }
+    save("SSH","603")
+    monitor(603,0,"124 0",true)
+    monitor(604,0,"124 1",true)
+    monitor(21600,0,"124 1",true)
+    monitor(21601,0,"124 1",true)
+    for word in ["resumed","restarted","unhealthy","healthy again","heartbeat","backlog"] {
+        if sql("SELECT count(*) FROM pending WHERE instr(message,?)>0",word) != "1" { return 1 }
+    }
+    sql("DELETE FROM pending")
+    for _ in 0..2 { observe("10.0.0.2 020000000001",[]) }
+    observe("10.0.0.3 FFFFFFFFFFFF",[])
+    if sql("SELECT count(*) FROM pending") != "1" { return 1 }
+    sql("DELETE FROM pending")
+    emit("SSH first")
+    emit("LAN second")
+    let shared: Vec<str> = ["base","base","base","status"]
+    let .Some(first) = next_head(shared,0) else { return 1 }
+    finish(first,"2\n{\"retry_after\":12.5}",0)
+    emit("STATUS independent")
+    let .Some(status) = next_head(shared,1) else { return 1 }
+    if status.route != "STATUS" { return 1 }
+    finish(status,"ok",1)
+    if next_head(shared,12000) is .Some(_) { return 1 }
+    let .Some(retry) = next_head(shared,12500) else { return 1 }
+    if retry.id != first.id { return 1 }
+    finish(retry,"ok",12500)
+    let .Some(second) = next_head(shared,12500) else { return 1 }
+    if second.route != "LAN" { return 1 }
+    // One post carries every waiting alert that fits, in order, for that webhook only.
+    sql("DELETE FROM pending")
+    let long = "LAN "
+    for _ in 0..1000 { long.push("x") }
+    for msg in ["SSH a","LAN b","STATUS other","SSH c",long.clone(),long] { emit(msg) }
+    let .Some(head) = next_head(shared,0) else { return 1 }
+    if head.route != "STATUS" { return 1 }
+    finish(head,"ok",0,.Some(batch(head,shared)))
+    let .Some(group) = next_head(shared,0) else { return 1 }
+    let sent = batch(group,shared)
+    if sent.lines.len() != 4 || sent.lines[0] != "SSH a" || sent.lines[1] != "LAN b" || sent.lines[2] != "SSH c" { return 1 }
+    finish(group,"1.5\n",0,.Some(sent))
+    if sql("SELECT count(*) FROM pending") != "5" { return 1 }
+    if next_head(shared,1499) is .Some(_) { return 1 }
+    if next_head(shared,2500,[9000,9000,9000,0]) is .Some(_) { return 1 }
+    let .Some(again) = next_head(shared,9000,[9000,9000,9000,0]) else { return 1 }
+    finish(again,"ok 0.5",9000,.Some(batch(again,shared)))
+    if sql("SELECT count(*) FROM pending") != "1" { return 1 }
+    // Discord refuses a group: each alert goes alone, only the bad one is set aside, the rest arrive.
+    sql("DELETE FROM pending")
+    for msg in ["SSH good","SSH bad","LAN good"] { emit(msg) }
+    let arrived: Vec<str> = []
+    let posts: u64 = 0
+    while posts < 12 {
+        let .Some(top) = next_head(["base","base","base","base"],0) else { break }
+        let group = batch(top,["base","base","base","base"])
+        posts += 1
+        let text = std.text.join(group.lines,",")
+        if std.text.contains(text,"SSH bad") { finish(top,"rejected 400",0,.Some(group)) }
+        else { arrived.push(text); finish(top,"ok",0,.Some(group)) }
+    }
+    let all = std.text.join(arrived,",")
+    if !std.text.starts_with(all,"SSH good,LAN good,STATUS Discord refused") { return 1 }
+    if posts != 5 || sql("SELECT count(*) FROM pending") != "0" || sql("SELECT count(*) FROM solo") != "0" { return 1 }
+    if sql("SELECT message||status FROM rejected") != "SSH badrejected 400" { return 1 }
+    0
+}

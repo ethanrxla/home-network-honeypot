@@ -1,0 +1,109 @@
+namespace hnh
+
+extern service Native {
+    fn request(op: [u8], a: [u8], b: [u8], mut buf: [u8]) -> u64 = "hnh_request"
+}
+
+fn host(op: str, a: str, b: str) -> str needs { Native } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n = Native.request(op, a, b, mut buf)
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let cmd = args.get_cloned(0) ?? "help"
+    let testing = cmd == "selftest"
+    let check = cmd == "check-ports"
+    let tail = cmd == "tail"
+    if !testing && !check && !tail && cmd != "run" {
+        std.sys.Stdio.write_out("hnh run [--dry-run] | check-ports | selftest | tail\n") ?? ()
+        return 2
+    }
+    let dry = testing || tail || check || (args.get_cloned(1) ?? "") == "--dry-run" || (std.os.env("DRY_RUN") ?? "1") != "0"
+    let urls: Vec<str> = []
+    for kind in ["SSH","LAN","MALWARE","STATUS"] {
+        let url = resolve_hook(std.os.env("DISCORD_WEBHOOK_$kind") ?? "",std.os.env("DISCORD_WEBHOOK_URL") ?? "")
+        if !dry && !valid_hook(url) {
+            std.sys.Stdio.write_out("Check Discord webhook settings\n") ?? ()
+            return 2
+        }
+        urls.push(versioned(url))
+    }
+    let cfg = toml.parse(std.sys.Fs.read_text("honeypot.toml") ?? return 2) ?? return 2
+    for name in ["ftp","telnet","http","mysql","redis","vnc","rdp","smb","ssh","ssh_backend"] {
+        let port = cfg.get_int(name) ?? -1
+        if port < 0 || port > 65535 { return 2 }
+    }
+    let dir = cfg.get_str("log_dir") ?? return 2
+    let db = cfg.get_str("database") ?? return 2
+    if dir == "" || dir.len() > 750 || db == "" || db == ":memory:" { return 2 }
+    let path = if check { "" } else if testing || tail { ":memory:" } else if dry { "$db.dry" } else { db.clone() }
+    host("init",path,"")
+    defer { let _ = host("close","","") }
+    if check {
+        let _ = bind_all(cfg,false,true)
+        return 0
+    }
+    setup()
+    let buf: Vec<u8> = Vec.filled(1048576,0)
+    let active: Vec<Listener> = []
+    sql("BEGIN")
+    if !tail {
+        if state("running") == "yes" { emit("STATUS alerter previously exited unexpectedly") }
+        emit("STATUS started sensors=SSH,LAN")
+        save("running","yes")
+        active = bind_all(cfg,testing,false)
+    }
+    sql("COMMIT")
+    if testing { return selftest(active,urls,mut buf) }
+    let oui = std.text.split(std.sys.Fs.read_text("oui.txt") ?? return 2,"\n")
+    let limits: Vec<Peer> = []
+    let gates: Vec<u64> = []
+    let next_poll: u64 = 0
+    let next_health: u64 = 0
+    while host("stop","","") == "0" {
+        let now = millis()/1000
+        sql("BEGIN")
+        follow(dir,now,mut buf)
+        if !tail {
+            poll(active,now,mut limits)
+            if now >= next_poll {
+                collect(oui)
+                if (cfg.get_int("ssh") ?? 0) > 0 {
+                    let place = "${cfg.get_str("ssh_ip") ?? "127.0.0.1"}:${cfg.get_int("ssh") ?? 0}"
+                    let result = host("relay",place,"${cfg.get_int("ssh_backend") ?? 0}")
+                    transition("relay",number(result) == 0,"SSH port closed $place $result","SSH port open again $place")
+                }
+                next_poll = now+60
+            }
+            if now >= next_health {
+                monitor(now,number(sql("SELECT count(*) FROM pending")),host("health",dir,""),active.len()>0)
+                next_health = now+1
+            }
+        }
+        sql("COMMIT")
+        let busy = false
+        let budget: u64 = if dry { 1000 } else { 1 }
+        for _ in 0..budget {
+            busy = drain(urls,dry,mut gates)
+            if !busy { break }
+        }
+        if !busy { std.time.sleep(std.time.millis(100)) }
+    }
+    if !tail {
+        sql("BEGIN")
+        emit("STATUS stopping")
+        save("running","no")
+        sql("COMMIT")
+        let deadline = millis()+7000
+        while millis()<deadline && sql("SELECT count(*) FROM pending") != "0" {
+            if !drain(urls,dry,mut gates) { std.time.sleep(std.time.millis(100)) }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { Native, std.sys.Host } { run() }
+}

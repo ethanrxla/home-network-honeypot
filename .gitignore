@@ -11,3 +11,9 @@ __pycache__/
 cowrie.json*
 **/var/
 *.jsonl*
+/hnh.exe
+/hnh
+/hnh-linux
+/.linux/
+*.sqlite3*
+/.blood/

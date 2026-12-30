@@ -1,0 +1,188 @@
+namespace hnh
+
+fn sql(statement: str, value: str = "") -> str needs { Native } {
+    host("sql", statement, value)
+}
+
+fn setup() needs { Native } {
+    let _ = sql("CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY, kind TEXT, message TEXT, due INTEGER DEFAULT 0, failures INTEGER DEFAULT 0)")
+    let _ = sql("CREATE INDEX IF NOT EXISTS by_kind ON pending(kind,id)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY)")
+    // solo: alerts to send one at a time. rejected: alerts Discord refused, kept for inspection.
+    let _ = sql("CREATE TABLE IF NOT EXISTS solo(id INTEGER PRIMARY KEY)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS rejected(id INTEGER PRIMARY KEY, kind TEXT, message TEXT, status TEXT)")
+}
+
+fn state(key: str) -> str needs { Native } {
+    sql("SELECT v FROM state WHERE k=?", key)
+}
+
+// Keys are internal constants only. Sensor values always use bindings.
+fn save(key: str, value: str) needs { Native } {
+    let _ = sql("INSERT INTO state VALUES('$key',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE v<>excluded.v", value)
+}
+
+fn emit(msg: str) needs { Native } {
+    let _ = sql("INSERT INTO pending(kind,message) VALUES(substr(?1,1,instr(?1,' ')-1),?1)", msg)
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn resolve_hook(override_url: str, fallback: str) -> str {
+    if override_url == "" { fallback.clone() } else { override_url.clone() }
+}
+
+fn valid_hook(url: str) -> bool {
+    let parts = std.text.split(url,"/")
+    if parts.len() != 7 && parts.len() != 8 { return false }
+    let i = parts.len()-3
+    parts[0] == "https:" && parts[1] == "" && parts[2] == "discord.com" && parts[3] == "api" &&
+        (i == 4 || (std.text.starts_with(parts[4],"v") && number(std.text.strip_prefix(parts[4],"v") ?? "") > 0)) &&
+        parts[i] == "webhooks" && number(parts[i+1]) > 0 && parts[i+2] != "" &&
+        !std.text.contains(url,"\\") && !std.text.contains(url," ") && !std.text.contains(url,"\n")
+}
+
+// Unversioned webhook URLs use an old API that reports waits in milliseconds, so name the version.
+fn versioned(url: str) -> str {
+    std.text.replace(url, "discord.com/api/webhooks/", "discord.com/api/v10/webhooks/")
+}
+
+// Discord allows about 30 webhook posts a minute, in bursts of 5.
+const POST_GAP: u64 = 2000
+const POST_BYTES: u64 = 1900
+
+// How long to wait after a post, from "ok" or "ok <seconds until the limit resets>".
+fn post_gap(response: str) -> u64 {
+    let reset = std.num.parse_f64(std.text.trim(std.text.strip_prefix(response,"ok") ?? "")) ?? 0.0
+    if !(reset > 0.0 && reset < 3600.0) { return POST_GAP }
+    let wait = (reset*1000.0 + 0.999).to_u64()
+    if wait > POST_GAP { wait } else { POST_GAP }
+}
+
+struct Head {
+    id: u64
+    due: u64
+    failures: u64
+    route: str
+    url: str
+}
+
+fn choose(heads: Vec<Head>, now: u64) -> Option<Head> {
+    let best: Option<Head> = .None
+    for h in heads {
+        if h.due > now { continue }
+        let blocked = false
+        for other in heads {
+            if other.url == h.url && other.id < h.id { blocked = true }
+        }
+        if blocked { continue }
+        if best is .Some(old) {
+            if old.route == "STATUS" || (h.route != "STATUS" && old.id < h.id) { continue }
+        }
+        best = .Some(h.clone())
+    }
+    best
+}
+
+// gates holds the earliest next post time for each route's webhook.
+fn next_head(urls: Vec<str>, now: u64, gates: Vec<u64> = []) -> Option<Head> needs { Native } {
+    let heads: Vec<Head> = []
+    let i: u64 = 0
+    for kind in ["SSH","LAN","MALWARE","STATUS"] {
+        let row = sql("SELECT id||' '||due||' '||failures FROM pending WHERE kind=? ORDER BY id LIMIT 1",kind)
+        let parts = std.text.split(row," ")
+        if parts.len() == 3 {
+            let gate = gates.get_cloned(i) ?? 0
+            let due = number(parts[1])
+            heads.push(Head { id: number(parts[0]), due: if gate > due { gate } else { due }, failures: number(parts[2]), route: kind.clone(), url: urls[i].clone() })
+        }
+        i += 1
+    }
+    choose(heads, now)
+}
+
+struct Batch {
+    kinds: str
+    last: u64
+    lines: Vec<str>
+}
+
+// The oldest waiting alerts for one webhook, in order, as many as fit in one Discord message.
+fn batch(h: Head, urls: Vec<str>) -> Batch needs { Native } {
+    let kinds = ""
+    let i: u64 = 0
+    for kind in ["SSH","LAN","MALWARE","STATUS"] {
+        if urls[i] == h.url {
+            if kinds != "" { kinds.push(",") }
+            kinds.push("'$kind'")
+        }
+        i += 1
+    }
+    let out = Batch { kinds, last: h.id, lines: [] }
+    let size: u64 = 0
+    let from = h.id
+    while true {
+        let row = sql("SELECT id||' '||message FROM pending WHERE id>=$from AND kind IN (${out.kinds}) ORDER BY id LIMIT 1")
+        let parts = std.text.splitn(row," ",2)
+        if parts.len() != 2 { break }
+        let alone = sql("SELECT 1 FROM solo WHERE id=${parts[0]}") == "1"
+        if !out.lines.is_empty() && (alone || size+parts[1].len()+1 > POST_BYTES) { break }
+        size += parts[1].len()+1
+        out.last = number(parts[0])
+        from = out.last+1
+        out.lines.push(parts[1].clone())
+        if alone { break }
+    }
+    out
+}
+
+// Discord refused the content. Retry a group one alert at a time, then set aside the bad one.
+fn reject(h: Head, b: Batch, status: str) needs { Native } {
+    let range = "FROM pending WHERE id>=${h.id} AND id<=${b.last} AND kind IN (${b.kinds})"
+    let _ = sql("BEGIN")
+    if b.lines.len() > 1 {
+        let _ = sql("INSERT OR IGNORE INTO solo SELECT id $range")
+    } else {
+        let _ = sql("INSERT INTO rejected(kind,message,status) SELECT kind,message,? $range",status)
+        let _ = sql("DELETE FROM rejected WHERE id<=(SELECT max(id) FROM rejected)-1000")
+        let _ = sql("DELETE FROM solo WHERE id=${h.id}")
+        let _ = sql("DELETE $range")
+        if h.route != "STATUS" { emit("STATUS Discord refused an alert ($status), kept in the rejected table") }
+    }
+    let _ = sql("COMMIT")
+}
+
+fn finish(h: Head, response: str, now: u64, sent: Option<Batch> = .None) needs { Native } {
+    if std.text.starts_with(response,"ok") {
+        if sent is .Some(b) {
+            let _ = sql("DELETE FROM solo WHERE id>=${h.id} AND id<=${b.last}")
+            let _ = sql("DELETE FROM pending WHERE id>=${h.id} AND id<=${b.last} AND kind IN (${b.kinds})")
+        } else { let _ = sql("DELETE FROM pending WHERE id=${h.id}") }
+    } else if std.text.starts_with(response,"rejected ") && sent is .Some(b) {
+        reject(h,b,response)
+    } else {
+        let fields = std.text.splitn(response,"\n",2)
+        let delay = retry_seconds(std.text.trim(fields[0]),fields.get_cloned(1) ?? "",h.failures)
+        let due = now + (delay*1000.0 + 0.999).to_u64()
+        let _ = sql("UPDATE pending SET due=$due,failures=failures+1 WHERE id=${h.id}")
+    }
+}
+
+fn millis() -> u64 needs { std.sys.Clock } { (std.time.wall_ns()/1000000).to_u64() }
+
+fn drain(urls: Vec<str>, dry: bool, mut gates: Vec<u64>) -> bool needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let .Some(h) = next_head(urls,millis(),gates) else { return false }
+    let sent = batch(h,urls)
+    let response = "ok"
+    if dry {
+        for msg in sent.lines { std.sys.Stdio.write_out("DRY_RUN $msg\n") ?? return false }
+    } else {
+        response = host("post",h.url,payload(std.text.join(sent.lines,"\n")))
+        let next = millis()+post_gap(response)
+        while gates.len() < urls.len() { gates.push(0) }
+        for i in 0..urls.len() { if urls[i] == h.url { gates[i] = next } }
+    }
+    finish(h,response,millis(),.Some(sent))
+    true
+}
