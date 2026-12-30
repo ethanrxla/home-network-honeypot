@@ -24,9 +24,8 @@ in `command_modules` in `src/cowrie/commands/__init__.py` — it needs to be
 last so it wins the `commands.update()` merge and overrides the built-in
 emulated handlers for the commands it covers.
 
-`etc/cowrie.cfg`'s `[output_discord]` section has a placeholder
-`url = https://discord.com/api/webhooks/id/token` — swap in your own webhook
-URL, or delete/comment the section to skip Discord alerts.
+The Docker stack automates this overlay and leaves Cowrie Discord output disabled.
+See the [stack instructions](../README.md) for the separate alerter.
 
 ## What `sensor_agent/` does
 

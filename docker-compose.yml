@@ -1,0 +1,63 @@
+# Host scripts generate .honeypot.json bindings after checking ports.
+name: home-honeypot
+x-common: &common
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    options: {max-size: "10m", max-file: "3"}
+x-probe: &probe
+  interval: 10s
+  timeout: 5s
+  retries: 4
+  start_period: 15s
+services:
+  cowrie:
+    <<: *common
+    build: ./cowrie
+    healthcheck:
+      <<: *probe
+      test:
+        - CMD
+        - /cowrie/cowrie-env/bin/python3
+        - /probe.py
+        - SSH
+    environment:
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - "./scripts/probe.py:/probe.py:ro"
+      - "${DATA_DIR:-./data}/cowrie:/cowrie/cowrie-git/var"
+    networks: [ssh]
+  canary:
+    <<: *common
+    build: ./canary
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "python", "/probe.py", "LAN"]
+    environment:
+      SERVICES: ""
+    volumes:
+      - "./scripts/probe.py:/probe.py:ro"
+      - "${DATA_DIR:-./data}/canary:/logs"
+    networks: [lan]
+  alerter:
+    <<: *common
+    build: ./alerter
+    stop_grace_period: 25s
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/state/alive').st_mtime > 60)"]
+    environment:
+      DISCORD_WEBHOOK_URL: "${DISCORD_WEBHOOK_URL:-}"
+      DISCORD_WEBHOOK_SSH: "${DISCORD_WEBHOOK_SSH:-}"
+      DISCORD_WEBHOOK_LAN: "${DISCORD_WEBHOOK_LAN:-}"
+      DISCORD_WEBHOOK_MALWARE: "${DISCORD_WEBHOOK_MALWARE:-}"
+      DISCORD_WEBHOOK_STATUS: "${DISCORD_WEBHOOK_STATUS:-}"
+      DRY_RUN: "${DRY_RUN:-1}"
+    volumes:
+      - "${DATA_DIR:-./data}/cowrie/log/cowrie:/ssh:ro"
+      - "${DATA_DIR:-./data}/canary:/lan:ro"
+      - "${DATA_DIR:-./data}/state:/state"
+networks:
+  ssh: {}
+  lan: {}

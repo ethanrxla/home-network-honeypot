@@ -55,21 +55,26 @@ device that joins, and optionally a fake SSH server (Cowrie) that records what a
    it shows up tagged as guest. First run downloads the MAC vendor DB (needs internet).
 5. Keep it running: systemd service on Linux, Task Scheduler at logon on Windows.
 
-## Layer 2: SSH honeypot (`cowrie/`, optional)
-1. Linux box or VM, ideally not the user's main machine. Install stock Cowrie and copy the overlay
-   exactly as `cowrie/README.md` says (sensor_agent/, sensor_agent_hook.py, etc/cowrie.cfg,
-   etc/userdb.txt). Add `"sensor_agent_hook",` as the **last** entry of `command_modules` in
-   `src/cowrie/commands/__init__.py` so it overrides the built-in handlers.
-2. `etc/cowrie.cfg` `[output_discord]` has a placeholder webhook. Put the user's webhook there or
-   comment the section out. Unknown commands escalate to an LLM using AWS credentials from the
-   environment; without them that tier just won't answer. Never hardcode credentials.
-3. Cowrie listens on 2222. To bait the internet, the user forwards router port 22 to 2222 on the
-   honeypot box. That exposes it publicly: explain this, keep the real SSH on another port or key-only,
-   and let the user make the router change.
-4. Verify: `ssh -p 2222 root@<honeypot-ip>` from another machine, run a few commands, check
-   `var/log/cowrie/cowrie.json` and the Discord alert.
-5. `telemetry_cache.py` serves fake bait files (decoy shadow hashes, wp-config, AWS creds). They're
-   fabricated; keep it that way.
+## Layer 2: Docker sensors (independent of the collector)
+1. Use Docker Desktop with Linux containers or Docker Engine with Compose v2,
+   Python 3.10+ and Paramiko for the self-test. See the root README for prerequisites.
+2. Run `scripts/start.ps1` on Windows or `./scripts/start.sh` on Linux.
+   The first run creates the root .env. Keep DRY_RUN=1, choose private DATA_DIR
+   and LAN_BIND_IP, and set unwanted ports to 0. Keep real SSH off 22.
+3. Start again. Review skipped ports and container status. Firewall commands
+   are suggestions only. Never forward LAN canaries or expose them over IPv6.
+4. Run the matching scripts/selftest.ps1 or scripts/selftest.sh. Require a
+   fresh dry-run login and every selected LAN service in alerter output.
+   Verify source addresses from a second owned device before trusting attribution.
+5. The owner creates a webhook in private #honeypot and fills the root .env.
+   Never echo it. Stop with scripts/stop.ps1 or scripts/stop.sh, switch to
+   DRY_RUN=0 and restart. Confirm every event arrives and check the six-hour heartbeat.
+   Optional DISCORD_WEBHOOK_SSH, _LAN, _MALWARE and _STATUS overrides use
+   the default webhook when blank. Keep the SQLite queue private.
+6. Explain that TCP 22 → 2222 exposes Cowrie to the internet. The owner
+   reserves the PC address and handles forwarding. If port translation is
+   unavailable, leave forwarding off unless the owner verifies the README same-port setup. Never expose the real SSH daemon.
+   Keep the synthetic bait files fabricated and the observe-only guard enabled.
 
 ## Rules
 - Observe and log only. No counter-attacks, no scanning or exploiting devices that join, no
