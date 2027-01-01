@@ -5,8 +5,14 @@ fn follow(dir: str, now: u64, mut buf: Vec<u8>) needs { Native } {
     for _ in 0..1000 {
         let n = Native.request("line","","",mut buf)
         if n == 0 { break }
-        let msg = event(std.text.from_utf8_lossy(buf.view_of()[0..n]))
-        if msg != "" { emit(msg) }
+        let raw = std.text.from_utf8_lossy(buf.view_of()[0..n])
+        let msg = event(raw)
+        if msg != "" {
+            emit(msg)
+            if std.text.contains(msg,"cowrie.command.input") || std.text.contains(msg,"cowrie.log.closed") || std.text.contains(msg,"cowrie.session.closed") {
+                recording(raw)
+            }
+        }
         else if n == buf.len()-1 { emit("STATUS oversized Cowrie record, details omitted") }
         save("SSH","$now")
     }
@@ -90,5 +96,24 @@ fn collect(oui: Vec<str>) needs { Native } {
             break
         }
         observe(row,oui)
+    }
+}
+
+// Keep full commands and replay in the same transaction as the cursor.
+fn recording(raw: str) needs { Native } {
+    let e = std.json.Value.parse(raw) ?? return
+    let name = (e.get("eventid") ?? return).as_str() ?? return
+    let session = (e.get("session") ?? return).as_str() ?? return
+    if session == "" || session.len() > 128 || clean(session,128) != session { return }
+    if name == "cowrie.command.input" {
+        let stamp = (e.get("timestamp") ?? .Null).as_str() ?? ""
+        let input = (e.get("input") ?? return).as_str() ?? return
+        let _ = host("remember",session,"${clean(stamp,64)}\n${visible(input)}")
+    } else if name == "cowrie.log.closed" {
+        let file = (e.get("ttylog") ?? .Null).as_str() ?? ""
+        let ip = (e.get("src_ip") ?? .Null).as_str() ?? "unknown"
+        let _ = host("replay",session,"${clean(ip,80)}\n${visible(file)}")
+    } else if name == "cowrie.session.closed" {
+        let _ = sql("DELETE FROM commands WHERE session=?",session)
     }
 }

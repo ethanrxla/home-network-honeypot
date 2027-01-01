@@ -86,5 +86,19 @@ fn selftest(active: Vec<Listener>, urls: Vec<str>, mut buf: Vec<u8>) -> u8 needs
     if !std.text.starts_with(all,"SSH good,LAN good,STATUS Discord refused") { return 1 }
     if posts != 5 || sql("SELECT count(*) FROM pending") != "0" || sql("SELECT count(*) FROM solo") != "0" { return 1 }
     if sql("SELECT message||status FROM rejected") != "SSH badrejected 400" { return 1 }
+    // A delayed attachment must keep its full body and stay ahead of later SSH.
+    let transcript = "SSH replay\n"
+    for _ in 0..2100 { transcript.push("x") }
+    emit(transcript)
+    emit("SSH later")
+    let .Some(file) = next_head(shared,0) else { return 1 }
+    let upload = batch(file,shared)
+    if !upload.file || upload.lines.len() != 1 || upload.lines[0] != "SSH replay" { return 1 }
+    finish(file,"3\n",0,.Some(upload))
+    if next_head(shared,2999) is .Some(_) { return 1 }
+    let .Some(delayed) = next_head(shared,3000) else { return 1 }
+    if file.id != delayed.id || sql("SELECT message FROM pending ORDER BY id LIMIT 1") != transcript { return 1 }
+    finish(delayed,"ok",3000,.Some(batch(delayed,shared)))
+    if sql("SELECT group_concat(message) FROM pending") != "SSH later" { return 1 }
     0
 }
