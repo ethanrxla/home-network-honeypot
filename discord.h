@@ -40,7 +40,7 @@ static void field(HINTERNET req, LPCWSTR name, char *out, int cap) {
     WideCharToMultiByte(CP_UTF8, 0, value, -1, out, cap, NULL, NULL);
 }
 #endif
-static void post(const char *url, const char *payload, char *out, size_t cap) {
+static void post(const char *url, const char *payload, const char *content_type, char *out, size_t cap) {
   Reply reply = {0};
   long status = 0;
 #ifdef _WIN32
@@ -59,11 +59,14 @@ static void post(const char *url, const char *payload, char *out, size_t cap) {
     goto done;
   req = WinHttpOpenRequest(conn, L"POST", path, NULL, NULL, NULL,
                            WINHTTP_FLAG_SECURE);
+  WCHAR mime[160];
+  if (!MultiByteToWideChar(CP_UTF8, 0, content_type, -1, mime, 160))
+    goto done;
   DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
   if (!req ||
       !WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy,
                         sizeof policy) ||
-      !WinHttpSendRequest(req, L"Content-Type: application/json\r\n", -1L,
+      !WinHttpSendRequest(req, mime, -1L,
                           (void *)payload, (DWORD)strlen(payload),
                           (DWORD)strlen(payload), 0) ||
       !WinHttpReceiveResponse(req, NULL) ||
@@ -95,7 +98,7 @@ done:
   if (!curl)
     return;
   struct curl_slist *headers =
-      curl_slist_append(NULL, "Content-Type: application/json");
+      curl_slist_append(NULL, content_type);
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);

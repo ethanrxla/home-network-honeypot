@@ -245,6 +245,7 @@ static void line(char *out, size_t cap) {
 
 #include "network.h"
 #include "discord.h"
+#include "replay.h"
 static char *copy(const unsigned char *p, size_t n) {
   char *s = malloc(n + 1);
   if (!s)
@@ -270,6 +271,7 @@ uint64_t hnh_request(const unsigned char *op, size_t no, const unsigned char *a,
 #endif
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
+    snprintf(tty_dir, sizeof tty_dir, "%s", y);
     if (*x) {
       if (sqlite3_open(x, &db) != SQLITE_OK)
         fatal("database open");
@@ -302,7 +304,13 @@ uint64_t hnh_request(const unsigned char *op, size_t no, const unsigned char *a,
   else if (IS("neighbor"))
     neighbours(out, cap);
   else if (IS("post"))
-    post(x, y, out, cap);
+    post(x, y, "Content-Type: application/json", out, cap);
+  else if (IS("remember"))
+    remember(x, y);
+  else if (IS("replay"))
+    replay(x, y);
+  else if (IS("dry-file") || !strncmp(key, "file:", 5))
+    send_file(IS("dry-file") ? x : key + 5, IS("dry-file") ? NULL : x, y, out, cap);
   else if (IS("now"))
     snprintf(out, cap, "%lld", (long long)time(NULL));
   else if (IS("stop"))

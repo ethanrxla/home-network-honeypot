@@ -9,6 +9,8 @@ fn setup() needs { Native } {
     let _ = sql("CREATE INDEX IF NOT EXISTS by_kind ON pending(kind,id)")
     let _ = sql("CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v TEXT)")
     let _ = sql("CREATE TABLE IF NOT EXISTS devices(mac TEXT PRIMARY KEY)")
+    let _ = sql("CREATE TABLE IF NOT EXISTS commands(session TEXT, stamp INTEGER, input TEXT)")
+    let _ = sql("CREATE INDEX IF NOT EXISTS by_session ON commands(session,stamp)")
     // solo: alerts to send one at a time. rejected: alerts Discord refused, kept for inspection.
     let _ = sql("CREATE TABLE IF NOT EXISTS solo(id INTEGER PRIMARY KEY)")
     let _ = sql("CREATE TABLE IF NOT EXISTS rejected(id INTEGER PRIMARY KEY, kind TEXT, message TEXT, status TEXT)")
@@ -106,6 +108,7 @@ struct Batch {
     kinds: str
     last: u64
     lines: Vec<str>
+    file: bool = false
 }
 
 // The oldest waiting alerts for one webhook, in order, as many as fit in one Discord message.
@@ -121,17 +124,21 @@ fn batch(h: Head, urls: Vec<str>) -> Batch needs { Native } {
     }
     let out = Batch { kinds, last: h.id, lines: [] }
     let size: u64 = 0
+    // Retrieve only the title of a large replay. The native uploader reads
+    // its complete queued body by id, outside the 8 KiB SQL result buffer.
+    let display = "CASE WHEN length(CAST(message AS BLOB))>$POST_BYTES AND instr(message,char(10))>0 THEN 'file '||substr(message,1,instr(message,char(10))-1) ELSE 'text '||message END"
     let from = h.id
     while true {
-        let row = sql("SELECT id||' '||message FROM pending WHERE id>=$from AND kind IN (${out.kinds}) ORDER BY id LIMIT 1")
-        let parts = std.text.splitn(row," ",2)
-        if parts.len() != 2 { break }
-        let alone = sql("SELECT 1 FROM solo WHERE id=${parts[0]}") == "1"
-        if !out.lines.is_empty() && (alone || size+parts[1].len()+1 > POST_BYTES) { break }
-        size += parts[1].len()+1
+        let row = sql("SELECT id||' '||$display FROM pending WHERE id>=$from AND kind IN (${out.kinds}) ORDER BY id LIMIT 1")
+        let parts = std.text.splitn(row," ",3)
+        if parts.len() != 3 { break }
+        let alone = parts[1] == "file" || sql("SELECT 1 FROM solo WHERE id=${parts[0]}") == "1"
+        if !out.lines.is_empty() && (alone || size+parts[2].len()+1 > POST_BYTES) { break }
+        size += parts[2].len()+1
         out.last = number(parts[0])
         from = out.last+1
-        out.lines.push(parts[1].clone())
+        out.file = parts[1] == "file"
+        out.lines.push(parts[2].clone())
         if alone { break }
     }
     out
@@ -175,10 +182,13 @@ fn drain(urls: Vec<str>, dry: bool, mut gates: Vec<u64>) -> bool needs { Native,
     let .Some(h) = next_head(urls,millis(),gates) else { return false }
     let sent = batch(h,urls)
     let response = "ok"
-    if dry {
+    if dry && sent.file {
+        host("dry-file","${h.id}","")
+    } else if dry {
         for msg in sent.lines { std.sys.Stdio.write_out("DRY_RUN $msg\n") ?? return false }
     } else {
-        response = host("post",h.url,payload(std.text.join(sent.lines,"\n")))
+        let op = if sent.file { "file:${h.id}" } else { "post" }
+        response = host(op,h.url,payload(std.text.join(sent.lines,"\n")))
         let next = millis()+post_gap(response)
         while gates.len() < urls.len() { gates.push(0) }
         for i in 0..urls.len() { if urls[i] == h.url { gates[i] = next } }

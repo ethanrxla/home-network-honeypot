@@ -39,7 +39,9 @@ fn run() -> u8 needs { Native, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.S
     let db = cfg.get_str("database") ?? return 2
     if dir == "" || dir.len() > 750 || db == "" || db == ":memory:" { return 2 }
     let path = if check { "" } else if testing || tail { ":memory:" } else if dry { "$db.dry" } else { db.clone() }
-    host("init",path,"")
+    let tty = cfg.get_str("tty_dir") ?? "data/cowrie/lib/cowrie/tty"
+    if tty == "" || tty.len() > 750 { return 2 }
+    host("init",path,tty)
     defer { let _ = host("close","","") }
     if check {
         let _ = bind_all(cfg,false,true)

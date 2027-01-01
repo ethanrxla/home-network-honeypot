@@ -1,6 +1,7 @@
 # Host paths are relative to the working directory. Set each IP to a LAN
 # interface for deployment. Zero disables a port. Leave Windows-owned ports off.
 log_dir = "data/cowrie/log/cowrie"
+tty_dir = "data/cowrie/lib/cowrie/tty"
 database = "hnh.sqlite3"
 ftp_ip = "127.0.0.1"
 ftp = 21
